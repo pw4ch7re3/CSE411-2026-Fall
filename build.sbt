@@ -141,6 +141,7 @@ lazy val sjcTypeChecker =
   (project in file("sjc-typechecker"))
     .settings(commonSettings*)
     .settings(
-      libraryDependencies += "junit" % "junit" % "4.13.2" % Test
+      libraryDependencies += "junit" % "junit" % "4.13.2" % Test,
+      exportJars := false
     )
     .dependsOn(sjcParser, sjcAst, sjcSymbolTable)
