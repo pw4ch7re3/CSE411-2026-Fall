@@ -116,88 +116,85 @@ public class SymbolTableBuilder {
 
     @Override
     public boolean visit(final FieldDeclaration node) {
-      for (final Object m : node.modifiers()) {
-        ((ASTNode) m).accept(this);
+      final VariableDeclarationFragment vdf = (VariableDeclarationFragment) node
+          .fragments().get(0);
+      final String name = vdf.getName().getIdentifier();
+      if (this.nameMap.containsKey(name)) {
+        throw new Error(node, "Error in field declaration '" + name
+            + "' : the field name has been used in:\n" + this.nameMap.get(name));
       }
-      node.getType().accept(this);
-      for (final Object o : node.fragments()) {
-        ((VariableDeclarationFragment) o).getName().accept(this);
-      }
+      this.nameMap.put(name, node);
       return false;
     }
 
     @Override
     public boolean visit(final MethodDeclaration node) {
-      for (final Object m : node.modifiers()) {
-        ((ASTNode) m).accept(this);
-      }
-      node.getReturnType2().accept(this);
-      node.getName().accept(this);
       for (final Object o : node.parameters()) {
         final SingleVariableDeclaration svd = (SingleVariableDeclaration) o;
-        svd.getType().accept(this);
-        svd.getName().accept(this);
+        final String name = svd.getName().getIdentifier();
+        if (this.nameMap.containsKey(name)) {
+          throw new Error(node, "Error in method parameter declaration of '"
+              + node.getName().getIdentifier() + "' : variable name '" + name
+              + "' has been used in:\n" + this.nameMap.get(name));
+        }
+
+        this.localNames.add(name);
+        this.nameMap.put(name, svd);
       }
       node.getBody().accept(this);
+
+      for (final String name : this.localNames) {
+        this.nameMap.remove(name);
+      }
+      this.localNames.clear();
       return false;
     }
 
     @Override
     public boolean visit(final MethodInvocation node) {
-      final Expression e = node.getExpression();
       final String methodName = node.getName().getIdentifier();
-      if ((e == null)
-          || ((e instanceof SimpleName) && ((SimpleName) e).getIdentifier()
-              .equals(this.className))) {
-        final MethodDeclaration md = this.methodMap.get(methodName);
-        if (md == null) {
-          throw new Error(node, "Could not resolve method \"" + methodName
-              + "\"");
+
+      if ((node.getExpression() == null)
+          || this.className.equals(node.getExpression().toString())) {
+        if (this.methodMap.containsKey(methodName)) {
+          this.result.put(node, this.methodMap.get(methodName));
+        } else {
+          throw new Error(node, "Cannot resolve method '" + methodName
+              + "' in\n:" + node);
         }
-        this.result.put(node, md);
       }
-      for (final Object o : node.arguments()) {
-        ((ASTNode) o).accept(this);
+      for (final Object e : node.arguments()) {
+        ((Expression) e).accept(this);
       }
       return false;
     }
 
     @Override
     public boolean visit(final SimpleName node) {
+      final String varName = node.getIdentifier();
       final ASTNode parent = node.getParent();
-      if (parent instanceof SingleVariableDeclaration) {
-        final String name = node.getIdentifier();
-        if (!this.localNames.add(name)) {
-          throw new Error(node, "Duplicate declaration of \"" + name + "\"");
+      if ((parent instanceof Expression) || (parent instanceof Statement)) {
+        if (this.nameMap.containsKey(varName)) {
+          this.result.put(node, this.nameMap.get(varName));
+        } else {
+          throw new Error(node, "Cannot resolve symbol '" + varName + "' in:\n"
+              + parent);
         }
-        this.nameMap.put(name, parent);
-        return false;
       }
-      if ((parent instanceof VariableDeclarationFragment)
-          || (parent instanceof MethodDeclaration)
-          || (parent instanceof TypeDeclaration)
-          || (parent instanceof org.eclipse.jdt.core.dom.SimpleType)) {
-        return false;
-      }
-      final String name = node.getIdentifier();
-      final ASTNode decl = this.nameMap.get(name);
-      if (decl == null) {
-        throw new Error(node, "Could not resolve symbol \"" + name + "\"");
-      }
-      this.result.put(node, decl);
       return false;
     }
 
     @Override
     public boolean visit(final VariableDeclarationStatement node) {
-      for (final Object o : node.fragments()) {
-        final VariableDeclarationFragment vdf = (VariableDeclarationFragment) o;
-        final String name = vdf.getName().getIdentifier();
-        if (!this.localNames.add(name)) {
-          throw new Error(vdf, "Duplicate declaration of \"" + name + "\"");
-        }
-        this.nameMap.put(name, node);
+      final VariableDeclarationFragment vdf = (VariableDeclarationFragment) node
+          .fragments().get(0);
+      final String name = vdf.getName().getIdentifier();
+      if (this.nameMap.containsKey(name)) {
+        throw new Error(node, "Error in local variable declaration '" + name
+            + "' : the variable name has been used in:\n" + this.nameMap.get(name));
       }
+      this.localNames.add(name);
+      this.nameMap.put(name, node);
       return false;
     }
 
@@ -234,56 +231,60 @@ public class SymbolTableBuilder {
 
     @Override
     public boolean visit(final TypeDeclaration node) {
-      final String name = node.getName().getIdentifier();
-
-      if (!hasPublicModifier(node.modifiers())) {
-        if (this.classMap.containsKey(name)) {
-          throw new Error(node, "Duplicate class \"" + name + "\"");
+      if (hasPublicModifier(node.modifiers())) {
+        // This is the main class.  Resolve its fields and methods first so
+        // references in method bodies can be bound below.
+        this.className = node.getName().getIdentifier();
+        if ("java.lang.String".equals(this.className)) {
+          throw new Error(node, "Cannot redeclare the String class");
         }
-        this.classMap.put(name, node);
-        for (final FieldDeclaration fd : node.getFields()) {
-          for (final Object o : fd.fragments()) {
-            final String fieldName = ((VariableDeclarationFragment) o)
-                .getName().getIdentifier();
-            final Pair<String, String> key = new Pair<>(name, fieldName);
-            if (this.fieldMap.containsKey(key)) {
-              throw new Error(fd, "Duplicate field \"" + fieldName
-                  + "\" in class \"" + name + "\"");
+        for (final Object o : node.bodyDeclarations()) {
+          if (o instanceof FieldDeclaration) {
+            ((ASTNode) o).accept(this);
+          } else if (o instanceof MethodDeclaration) {
+            final MethodDeclaration md = (MethodDeclaration) o;
+            final String methodName = md.getName().getIdentifier();
+            if (this.methodMap.containsKey(methodName)) {
+              throw new Error(md, "Error in method declaration '" + methodName
+                  + "' : the method name has been used in:\n"
+                  + this.methodMap.get(methodName));
             }
-            this.fieldMap.put(key, fd);
+            this.methodMap.put(methodName, md);
+          } else {
+            throw new Error((ASTNode) o,
+                "Unexpected TypeDeclaration's member: '" + node + "'");
+          }
+        }
+        for (final Object o : node.bodyDeclarations()) {
+          if (o instanceof MethodDeclaration) {
+            ((ASTNode) o).accept(this);
           }
         }
         return false;
       }
 
-      this.className = name;
-      for (final FieldDeclaration fd : node.getFields()) {
-        for (final Object o : fd.fragments()) {
-          final String fieldName = ((VariableDeclarationFragment) o).getName()
-              .getIdentifier();
-          if (this.nameMap.containsKey(fieldName)) {
-            throw new Error(fd, "Duplicate field \"" + fieldName + "\"");
-          }
-          this.nameMap.put(fieldName, fd);
-        }
+      final String className = node.getName().getIdentifier();
+      if (this.classMap.containsKey(className)) {
+        throw new Error(node, "Error in class declaration '" + className
+            + "' : the class name has been used in:\n"
+            + this.classMap.get(className));
       }
-      for (final MethodDeclaration md : node.getMethods()) {
-        final String methodName = md.getName().getIdentifier();
-        if (this.methodMap.containsKey(methodName)) {
-          throw new Error(md, "Duplicate method \"" + methodName + "\"");
-        }
-        this.methodMap.put(methodName, md);
-      }
+      this.classMap.put(className, node);
 
-      for (final FieldDeclaration fd : node.getFields()) {
-        fd.accept(this);
-      }
-      for (final MethodDeclaration md : node.getMethods()) {
-        final Map<String, ASTNode> saved = new HashMap<>(this.nameMap);
-        this.localNames.clear();
-        md.accept(this);
-        this.nameMap = saved;
-        this.localNames.clear();
+      for (final Object o : node.bodyDeclarations()) {
+        // simple class declaration only has field declarations
+        final FieldDeclaration fd = (FieldDeclaration) o;
+
+        final VariableDeclarationFragment vdf = (VariableDeclarationFragment) fd
+            .fragments().get(0);
+        final String name = vdf.getName().getIdentifier();
+        final Pair<String, String> p = new Pair<>(className, name);
+        if (this.fieldMap.containsKey(p)) {
+          throw new Error(fd, "Error in field declaration '" + name
+              + "' : the field name has been used in:\n"
+              + this.fieldMap.get(new Pair<>(className, name)));
+        }
+        this.fieldMap.put(p, fd);
       }
       return false;
     }
