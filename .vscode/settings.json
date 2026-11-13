@@ -13,7 +13,8 @@
         "**/sjc-parser/**/*.java",
         "**/sjc-ast/**/*.java",
         "**/sjc-symboltable/**/*.java",
-        "**/sjc-typechecker/**/*.java"
+        "**/sjc-typechecker/**/*.java",
+        "**/sjc-ll-gen/**/*.java"
     ],
     "[json]": {
         "editor.formatOnSave": false,
