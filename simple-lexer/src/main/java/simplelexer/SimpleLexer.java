@@ -61,7 +61,6 @@ public final class SimpleLexer {
   /** DFA transition function. A null result means that no transition exists. */
   private State transition(final State state, final char c) {
     switch (state) {
-      // TODO: Implement the DFA transitions.    
       case START:
         if (c == '0') {
           return State.ZERO;
