@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.AbstractMap.SimpleEntry;
 
 import org.eclipse.jdt.core.dom.ASTNode;
 import org.eclipse.jdt.core.dom.ASTVisitor;
@@ -298,49 +299,200 @@ public final class LLVMIRGenerator {
 
       @Override
       public boolean visit(final Block node) {
-        // TODO
+        // { <statements> }
+        for (final Object o : node.statements()) {
+          emitStatement((Statement) o);
+        }
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final ExpressionStatement node) {
-        // TODO
+        // <expression> ;
+        emitSideEffect(node.getExpression());
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final IfStatement node) {
-        // TODO
+        final Value cond = emitExpression(node.getExpression());
+        final String iftrue = label("if.then");
+        final String iffalse = (node.getElseStatement() != null) ?
+          label("if.else") : null;
+        final String dest = label("if.end");
+
+        // br i1 <cond>, label %iftrue, label %iffalse
+        branch(cond, iftrue, (iffalse != null) ? iffalse : dest);
+
+        // iftrue:
+        //   { <statements> }
+        //   br label %dest
+        startBlock(iftrue);
+        emitStatement(node.getThenStatement());
+        if (!terminated) {
+          jump(dest);
+        }
+
+        // iffalse:
+        //   { <statements> }
+        //   br label %dest
+        if (iffalse != null) {
+          startBlock(iffalse);
+          emitStatement(node.getElseStatement());
+          if (!terminated) {
+            jump(dest);
+          }
+        }
+
+        // dest:
+        startBlock(dest);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final WhileStatement node) {
-        // TODO
+        final String header = label("while.cond");
+        final String body = label("while.body");
+        final String exit = label("while.end");
+
+        // br label %header
+        jump(header);
+
+        // header:
+        //   %cond = <expression>
+        //   br i1 %cond, label %body, label %exit
+        startBlock(header);
+        final Value cond = emitExpression(node.getExpression());
+        branch(cond, body, exit);
+
+        // body:
+        //   { <statements> }
+        //   br label %header
+        startBlock(body);
+        emitStatement(node.getBody());
+        if (!terminated) {
+          jump(header);
+        }
+
+        // exit:
+        startBlock(exit);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final DoStatement node) {
-        // TODO
+        final String body = label("do.body");
+        final String header = label("do.cond");
+        final String exit = label("do.end");
+
+        // br label %body
+        jump(body);
+
+        // body:
+        //   { <statements> }
+        //   br label %header
+        startBlock(body);
+        emitStatement(node.getBody());
+        if (!terminated) {
+          jump(header);
+        }
+
+        // header:
+        //   %cond = <expression>
+        //   br i1 %cond, label %body, label %exit
+        startBlock(header);
+        final Value cond = emitExpression(node.getExpression());
+        branch(cond, body, exit);
+
+        // exit:
+        startBlock(exit);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final ForStatement node) {
-        // TODO
+        for (final Object i : node.initializers()) {
+          emitSideEffect((Expression) i);
+        }
+        final String header = label("for.cond");
+        final String body = label("for.body");
+        final String latch = label("for.update");
+        final String exit = label("for.end");
+
+        // br label %header
+        jump(header);
+
+        // header:
+        //   %cond = <expression>
+        //   br i1 %cond, label %body, label %exit
+        startBlock(header);
+        if (node.getExpression() != null) {
+          final Value cond = emitExpression(node.getExpression());
+          branch(cond, body, exit);
+        } else {
+          jump(body);
+        }
+
+        // body:
+        //   { <statements> }
+        //   br label %latch
+        startBlock(body);
+        emitStatement(node.getBody());
+        if (!terminated) {
+          jump(latch);
+        }
+
+        // latch:
+        //   { <expressions> }
+        //   br label %header
+        startBlock(latch);
+        for (final Object i : node.updaters()) {
+          emitSideEffect((Expression) i);
+        }
+        jump(header);
+
+        // exit:
+        startBlock(exit);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final ReturnStatement node) {
-        // TODO
+        // ret <type> <value>
+        // ret void
+        if (node.getExpression() == null) {
+          line("ret void");
+        } else {
+          final Value returnValue = emitExpression(node.getExpression());
+          line("ret " + llvmType(returnType) + " " + returnValue.operand);
+        }
+        terminated = true;
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final VariableDeclarationStatement node) {
-        // TODO
+        // store <ty> <value>, ptr <pointer>
+        for (final Object o : node.fragments()) {
+          final VariableDeclarationFragment vdf = (VariableDeclarationFragment) o;
+          final Slot slot = locals.get(vdf.getName().getIdentifier());
+          if (slot == null) {
+            throw error(node, "Unknown local variable " + vdf.getName());
+          }
+          if (vdf.getInitializer() != null) {
+            final Value rvalue = emitExpression(vdf.getInitializer());
+            line("store " + llvmType(slot.type) + " " + rvalue.operand +
+              ", ptr " + slot.address);
+          }
+        }
+        handled = true;
         return false;
       }
 
@@ -394,91 +546,624 @@ public final class LLVMIRGenerator {
 
       @Override
       public boolean visit(final Assignment node) {
-        // TODO
+        // store <ty> <value>, ptr <pointer>
+        if (node.getOperator() != Assignment.Operator.ASSIGN) {
+          throw error(node, "Unsupported assignment operator: " + node.getOperator());
+        }
+        Expression lhs = node.getLeftHandSide();
+        while (lhs instanceof ParenthesizedExpression) {
+          lhs = ((ParenthesizedExpression) lhs).getExpression();
+        }
+
+        Value base = null;
+        Value index = null;
+        switch (lhs.getNodeType()) {
+          case ASTNode.ARRAY_ACCESS:
+            base = emitExpression(((ArrayAccess) lhs).getArray());
+            index = emitExpression(((ArrayAccess) lhs).getIndex());
+            break;
+          case ASTNode.FIELD_ACCESS:
+            base = emitExpression(((FieldAccess) lhs).getExpression());
+            break;
+          default:
+            break;
+        }
+        final Value rvalue = emitExpression(node.getRightHandSide());
+
+        final Address target;
+        switch (lhs.getNodeType()) {
+          case ASTNode.SIMPLE_NAME: {
+            final SimpleName name = (SimpleName) lhs;
+            if (symbols.get(name) instanceof FieldDeclaration) {
+              final String pointer = globalName(mainClassName, name.getIdentifier());
+              target = new Address(pointer, requireType(name));
+            } else {
+              final String id = name.getIdentifier();
+              final Slot slot = locals.get(id);
+              if (slot == null) {
+                throw error(name, "Unknown variable " + id);
+              }
+              target = new Address(slot.address, slot.type);
+            }
+            break;
+          }
+          case ASTNode.ARRAY_ACCESS: {
+            // %isnull = icmp eq ptr %array, null
+            // br i1 %isnull, label %fail, label %ok
+            final String isnull = temp();
+            line(isnull + " = icmp eq ptr " + base.operand + ", null");
+            final String fail = label("check.fail");
+            final String ok = label("check.ok");
+            branch(new Value(null, isnull), fail, ok);
+            startBlock(fail);
+            line("call void @abort()");
+            line("unreachable");
+            startBlock(ok);
+
+            // %pointer = getelementptr <type>, ptr %array, i32 %index
+            final Type type = ((ArrayType) base.type).baseType;
+            final String pointer = temp();
+            line(pointer + " = getelementptr " + llvmType(type) +
+              ", ptr " + base.operand + ", i32 " + index.operand);
+            target = new Address(pointer, type);
+            break;
+          }
+          case ASTNode.FIELD_ACCESS: {
+            final FieldDeclaration field = (FieldDeclaration) symbols.get(lhs);
+
+            // %isnull = icmp eq ptr %object, null
+            // br i1 %isnull, label %fail, label %ok
+            final String isnull = temp();
+            line(isnull + " = icmp eq ptr " + base.operand + ", null");
+            final String fail = label("check.fail");
+            final String ok = label("check.ok");
+            branch(new Value(null, isnull), fail, ok);
+            startBlock(fail);
+            line("call void @abort()");
+            line("unreachable");
+            startBlock(ok);
+
+            // %pointer = getelementptr inbounds %class.<owner>, ptr %object, i32 0, i32 <index>
+            final String owner = ((TypeDeclaration) field.getParent())
+              .getName().getIdentifier();
+            final String pointer = temp();
+            line(pointer + " = getelementptr inbounds " + classType(owner) +
+              ", ptr " + base.operand + ", i32 0, i32 " + fieldIndices.get(field));
+            target = new Address(pointer, requireType(field));
+            break;
+          }
+          default:
+            throw error(lhs, "Unsupported lvalue: " + lhs);
+        }
+        line("store " + llvmType(target.type) + " " + rvalue.operand +
+          ", ptr " + target.pointer);
+        value = new Value(target.type, rvalue.operand);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final PostfixExpression node) {
-        // TODO
+        // %old = load i32, ptr %pointer
+        // %new = add i32 %old, 1
+        // store i32 %new, ptr %pointer
+        final Address target;
+        Expression operand = node.getOperand();
+        while (operand instanceof ParenthesizedExpression) {
+          operand = ((ParenthesizedExpression) operand).getExpression();
+        }
+        switch (operand.getNodeType()) {
+          case ASTNode.SIMPLE_NAME: {
+            final SimpleName name = (SimpleName) operand;
+            if (symbols.get(name) instanceof FieldDeclaration) {
+              final String pointer = globalName(mainClassName, name.getIdentifier());
+              target = new Address(pointer, requireType(name));
+            } else {
+              final String id = name.getIdentifier();
+              final Slot slot = locals.get(id);
+              if (slot == null) {
+                throw error(name, "Unknown variable " + id);
+              }
+              target = new Address(slot.address, slot.type);
+            }
+            break;
+          }
+          case ASTNode.ARRAY_ACCESS: {
+            final ArrayAccess access = (ArrayAccess) operand;
+            final Value array = emitExpression(access.getArray());
+            final Value index = emitExpression(access.getIndex());
+            // %isnull = icmp eq ptr %array, null
+            // br i1 %isnull, label %fail, label %ok
+            final String isnull = temp();
+            line(isnull + " = icmp eq ptr " + array.operand + ", null");
+            final String fail = label("check.fail");
+            final String ok = label("check.ok");
+            branch(new Value(null, isnull), fail, ok);
+            startBlock(fail);
+            line("call void @abort()");
+            line("unreachable");
+            startBlock(ok);
+
+            // %pointer = getelementptr <type>, ptr %array, i32 %index
+            final Type type = ((ArrayType) array.type).baseType;
+            final String pointer = temp();
+            line(pointer + " = getelementptr " + llvmType(type) +
+              ", ptr " + array.operand + ", i32 " + index.operand);
+            target = new Address(pointer, type);
+            break;
+          }
+          case ASTNode.FIELD_ACCESS: {
+            final FieldAccess access = (FieldAccess) operand;
+            final Value object = emitExpression(access.getExpression());
+            final FieldDeclaration field = (FieldDeclaration) symbols.get(access);
+            // %isnull = icmp eq ptr %object, null
+            // br i1 %isnull, label %fail, label %ok
+            final String isnull = temp();
+            line(isnull + " = icmp eq ptr " + object.operand + ", null");
+            final String fail = label("check.fail");
+            final String ok = label("check.ok");
+            branch(new Value(null, isnull), fail, ok);
+            startBlock(fail);
+            line("call void @abort()");
+            line("unreachable");
+            startBlock(ok);
+
+            // %pointer = getelementptr inbounds %class.<owner>, ptr %object, i32 0, i32 <index>
+            final String owner = ((TypeDeclaration) field.getParent())
+              .getName().getIdentifier();
+            final String pointer = temp();
+            line(pointer + " = getelementptr inbounds " + classType(owner) +
+              ", ptr " + object.operand + ", i32 0, i32 " + fieldIndices.get(field));
+            target = new Address(pointer, requireType(field));
+            break;
+          }
+          default:
+            throw error(operand, "Unsupported lvalue: " + operand);
+        }
+        final String old = temp();
+        final String next = temp();
+        final String op = (node.getOperator() == PostfixExpression.Operator.INCREMENT) ?
+          "add" : "sub";
+        line(old + " = load i32, ptr " + target.pointer);
+        line(next + " = " + op + " i32 " + old + ", 1");
+        line("store i32 " + next + ", ptr " + target.pointer);
+        value = new Value(target.type, old);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final NumberLiteral node) {
-        // TODO
+        // <number>
+        final String token = node.getToken().replace("_", "");
+        final int number = (int) Long.decode(token).longValue();
+        value = new Value(requireType(node), Integer.toString(number));
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final BooleanLiteral node) {
-        // TODO
+        // true | false
+        value = new Value(requireType(node),
+          node.booleanValue() ? "true" : "false");
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final NullLiteral node) {
-        // TODO
+        // null
+        value = new Value(requireType(node), "null");
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final ParenthesizedExpression node) {
-        // TODO
+        // ( <expression> )
+        value = emitExpression(node.getExpression());
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final SimpleName node) {
-        // TODO
+        // %result = load <ty>, ptr <address>
+        final String id = node.getIdentifier();
+        final Type type = requireType(node);
+        final String address;
+        if (symbols.get(node) instanceof FieldDeclaration) {
+          address = globalName(mainClassName, id);
+        } else {
+          final Slot slot = locals.get(id);
+          if (slot == null) {
+            throw error(node, "Unknown variable " + id);
+          }
+          address = slot.address;
+        }
+        final String result = temp();
+        line(result + " = load " + llvmType(type) + ", ptr " + address);
+        value = new Value(type, result);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final ArrayAccess node) {
-        // TODO
+        // %pointer = getelementptr <ty>, ptr %array, i32 %index
+        // %result = load <ty>, ptr %pointer
+        final Value array = emitExpression(node.getArray());
+        final Value index = emitExpression(node.getIndex());
+        // %isnull = icmp eq ptr %array, null
+        // br i1 %isnull, label %fail, label %ok
+        final String isnull = temp();
+        line(isnull + " = icmp eq ptr " + array.operand + ", null");
+        final String fail = label("check.fail");
+        final String ok = label("check.ok");
+        branch(new Value(null, isnull), fail, ok);
+        startBlock(fail);
+        line("call void @abort()");
+        line("unreachable");
+        startBlock(ok);
+        final Type element = ((ArrayType) array.type).baseType;
+        final String pointer = temp();
+        final String result = temp();
+        line(pointer + " = getelementptr " + llvmType(element) + ", ptr "
+          + array.operand + ", i32 " + index.operand);
+        line(result + " = load " + llvmType(element) + ", ptr " + pointer);
+        value = new Value(element, result);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final FieldAccess node) {
-        // TODO
+        // %pointer = getelementptr inbounds %class.<owner>, ptr %object, i32 0, i32 <index>
+        // %result = load <ty>, ptr %pointer
+        final Value object = emitExpression(node.getExpression());
+        final FieldDeclaration field = (FieldDeclaration) symbols.get(node);
+        final String owner = ((TypeDeclaration) field.getParent())
+          .getName().getIdentifier();
+        // %isnull = icmp eq ptr %object, null
+        // br i1 %isnull, label %fail, label %ok
+        final String isnull = temp();
+        line(isnull + " = icmp eq ptr " + object.operand + ", null");
+        final String fail = label("check.fail");
+        final String ok = label("check.ok");
+        branch(new Value(null, isnull), fail, ok);
+        startBlock(fail);
+        line("call void @abort()");
+        line("unreachable");
+        startBlock(ok);
+        final Type type = requireType(field);
+        final String pointer = temp();
+        final String result = temp();
+        line(pointer + " = getelementptr inbounds " + classType(owner)
+          + ", ptr " + object.operand + ", i32 0, i32 "
+          + fieldIndices.get(field));
+        line(result + " = load " + llvmType(type) + ", ptr " + pointer);
+        value = new Value(type, result);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final PrefixExpression node) {
-        // TODO
+        // %result = sub i32 0, %operand       ; -<expression>
+        // %result = xor i32 %operand, -1      ; ~<expression>
+        // %result = xor i1 %operand, true     ; !<expression>
+        final Value operand = emitExpression(node.getOperand());
+        final PrefixExpression.Operator op = node.getOperator();
+        switch (op.toString()) {
+          case "+":
+            value = operand;
+            break;
+          case "-": {
+            final String result = temp();
+            line(result + " = sub i32 0, " + operand.operand);
+            value = new Value(requireType(node), result);
+            break;
+          }
+          case "~": {
+            final String result = temp();
+            line(result + " = xor i32 " + operand.operand + ", -1");
+            value = new Value(requireType(node), result);
+            break;
+          }
+          case "!": {
+            final String result = temp();
+            line(result + " = xor i1 " + operand.operand + ", true");
+            value = new Value(requireType(node), result);
+            break;
+          }
+          default:
+            throw error(node, "Unsupported prefix operator: " + op);
+        }
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final InfixExpression node) {
-        // TODO
+        // %result = <op> <ty> %left, %right
+        final InfixExpression.Operator op = node.getOperator();
+        final Type resultType = requireType(node);
+        final int count = 1 + node.extendedOperands().size();
+        if ((op == InfixExpression.Operator.CONDITIONAL_AND)
+          || (op == InfixExpression.Operator.CONDITIONAL_OR)) {
+          // br i1 %left, label %rhs, label %end      ; &&
+          // br i1 %left, label %end, label %rhs      ; ||
+          // rhs:
+          //   %right = <expression>
+          //   br label %end
+          // end:
+          //   %result = phi i1 [ <short-circuit>, %left ], [ %right, %rhs ]
+          final boolean and = op == InfixExpression.Operator.CONDITIONAL_AND;
+          Value current = emitExpression(node.getLeftOperand());
+          for (int i = 0; i < count; i++) {
+            final Expression rightExpression = (i == 0) ? node.getRightOperand()
+              : (Expression) node.extendedOperands().get(i - 1);
+            final String leftBlock = block;
+            final String rhsLabel = label(and ? "and.rhs" : "or.rhs");
+            final String endLabel = label(and ? "and.end" : "or.end");
+            branch(current, and ? rhsLabel : endLabel, and ? endLabel : rhsLabel);
+            startBlock(rhsLabel);
+            final Value right = emitExpression(rightExpression);
+            final String rightBlock = block;
+            jump(endLabel);
+            startBlock(endLabel);
+            final String result = temp();
+            line(result + " = phi i1 [ " + (and ? "false" : "true") + ", %"
+              + leftBlock + " ], [ " + right.operand + ", %" + rightBlock
+              + " ]");
+            current = new Value(resultType, result);
+          }
+          value = current;
+          handled = true;
+          return false;
+        }
+        Value current = emitExpression(node.getLeftOperand());
+        for (int i = 0; i < count; i++) {
+          final Expression rightExpression = (i == 0) ? node.getRightOperand()
+            : (Expression) node.extendedOperands().get(i - 1);
+          final Value right = emitExpression(rightExpression);
+          final String type = llvmType(current.type);
+          final String result = temp();
+          final String instruction;
+          switch (op.toString()) {
+            case "+":
+              instruction = "add";
+              break;
+            case "-":
+              instruction = "sub";
+              break;
+            case "*":
+              instruction = "mul";
+              break;
+            case "/":
+            case "%": {
+              // %zero = icmp eq i32 %right, 0
+              // br i1 %zero, label %fail, label %ok
+              final String zero = temp();
+              line(zero + " = icmp eq i32 " + right.operand + ", 0");
+              final String fail = label("check.fail");
+              final String ok = label("check.ok");
+              branch(new Value(null, zero), fail, ok);
+              startBlock(fail);
+              line("call void @abort()");
+              line("unreachable");
+              startBlock(ok);
+
+              // Java defines INT_MIN / -1 as INT_MIN (and % as 0), but LLVM's
+              // sdiv/srem are undefined there, so divide by 1 and fix the result.
+              //
+              // %minusone = icmp eq i32 %right, -1
+              // %divisor = select i1 %minusone, i32 1, i32 %right
+              // %quotient = <sdiv|srem> i32 %left, %divisor
+              // %result = select i1 %minusone, i32 <-%left | 0>, i32 %quotient
+              final boolean divide = op.equals(InfixExpression.Operator.DIVIDE);
+              final String minusOne = temp();
+              final String divisor = temp();
+              final String quotient = temp();
+              line(minusOne + " = icmp eq i32 " + right.operand + ", -1");
+              line(divisor + " = select i1 " + minusOne + ", i32 1, i32 " +
+                right.operand);
+              line(quotient + " = " + (divide ? "sdiv" : "srem") +
+                " i32 " + current.operand + ", " + divisor);
+              if (divide) {
+                final String negated = temp();
+                line(negated + " = sub i32 0, " + current.operand);
+                line(result + " = select i1 " + minusOne + ", i32 " + negated +
+                  ", i32 " + quotient);
+              } else {
+                line(result + " = select i1 " + minusOne + ", i32 0, i32 " +
+                  quotient);
+              }
+              current = new Value(resultType, result);
+              continue;
+            }
+            case "&":
+              instruction = "and";
+              break;
+            case "|":
+              instruction = "or";
+              break;
+            case "^":
+              instruction = "xor";
+              break;
+            case "<<":
+            case ">>":
+            case ">>>": {
+              final String shift = op.equals(InfixExpression.Operator.LEFT_SHIFT) ? "shl" :
+                op.equals(InfixExpression.Operator.RIGHT_SHIFT_SIGNED) ? "ashr" : "lshr";
+              // Java uses only the low five bits of the shift distance.
+              final String masked = temp();
+              line(masked + " = and i32 " + right.operand + ", 31");
+              line(result + " = " + shift + " i32 " + current.operand + ", " + masked);
+              current = new Value(resultType, result);
+              continue;
+            }
+            case "<":
+              instruction = "icmp slt";
+              break;
+            case ">":
+              instruction = "icmp sgt";
+              break;
+            case "<=":
+              instruction = "icmp sle";
+              break;
+            case ">=":
+              instruction = "icmp sge";
+              break;
+            case "==":
+              instruction = "icmp eq";
+              break;
+            case "!=":
+              instruction = "icmp ne";
+              break;
+            default:
+              throw error(node, "Unsupported infix operator: " + op);
+          }
+          line(result + " = " + instruction + " " + type + " "
+            + current.operand + ", " + right.operand);
+          current = new Value(resultType, result);
+        }
+        value = current;
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final ConditionalExpression node) {
-        // TODO
+        // br i1 %cond, label %then, label %else
+        // then:
+        //   %a = <expression>
+        //   br label %end
+        // else:
+        //   %b = <expression>
+        //   br label %end
+        // end:
+        //   %result = phi <ty> [ %a, %then ], [ %b, %else ]
+        final Value condition = emitExpression(node.getExpression());
+        final Type type = requireType(node);
+        final String thenLabel = label("cond.then");
+        final String elseLabel = label("cond.else");
+        final String endLabel = label("cond.end");
+        branch(condition, thenLabel, elseLabel);
+        startBlock(thenLabel);
+        final Value thenValue = emitExpression(node.getThenExpression());
+        final String thenBlock = block;
+        jump(endLabel);
+        startBlock(elseLabel);
+        final Value elseValue = emitExpression(node.getElseExpression());
+        final String elseBlock = block;
+        jump(endLabel);
+        startBlock(endLabel);
+        final String result = temp();
+        line(result + " = phi " + llvmType(type) + " [ " + thenValue.operand
+            + ", %" + thenBlock + " ], [ " + elseValue.operand + ", %"
+            + elseBlock + " ]");
+        value = new Value(type, result);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final MethodInvocation node) {
-        // TODO
+        // %result = call <ty> @<callee>(<ty> <arg>, ...)
+        // call void @<callee>(<ty> <arg>, ...)
+        final Object symbol = symbols.get(node);
+        final Pair<Type, List<Type>> signature = requireMethodType(symbol);
+        final StringBuilder arguments = new StringBuilder();
+        for (int i = 0; i < node.arguments().size(); i++) {
+          final Value argument = emitExpression((Expression) node.arguments().get(i));
+          if (i != 0) {
+            arguments.append(", ");
+          }
+          arguments.append(llvmType(signature.second.get(i))).append(' ')
+              .append(argument.operand);
+        }
+        final String callee = (symbol instanceof MethodDeclaration)
+            ? functionName((MethodDeclaration) symbol)
+            : runtimeFunction((Method) symbol);
+        if (signature.first instanceof VoidType) {
+          line("call void " + callee + "(" + arguments + ")");
+          value = new Value(signature.first, null);
+        } else {
+          final String result = temp();
+          line(result + " = call " + llvmType(signature.first) + " " + callee
+              + "(" + arguments + ")");
+          value = new Value(signature.first, result);
+        }
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final ArrayCreation node) {
-        // TODO
+        // %array = call ptr @sj_calloc(i64 <length>, i64 <size>)
+        // { %slot = getelementptr <ty>, ptr %array, i32 <i>
+        //   store <ty> <item>, ptr %slot }       ; for each initializer
+        final ArrayType arrayType = (ArrayType) requireType(node);
+        final Type element = arrayType.baseType;
+        final String elementType = llvmType(element);
+        final String array = temp();
+        if (node.getInitializer() != null) {
+          final List<?> expressions = node.getInitializer().expressions();
+          line(array + " = call ptr @sj_calloc(i64 " + expressions.size()
+              + ", i64 " + allocationSize(element) + ")");
+          for (int i = 0; i < expressions.size(); i++) {
+            final Value item = emitExpression((Expression) expressions.get(i));
+            final String slot = temp();
+            line(slot + " = getelementptr " + elementType + ", ptr " + array
+                + ", i32 " + i);
+            line("store " + elementType + " " + item.operand + ", ptr " + slot);
+          }
+        } else {
+          final Value length = emitExpression((Expression) node.dimensions().get(0));
+          // %negative = icmp slt i32 %length, 0
+          // br i1 %negative, label %fail, label %ok
+          final String negative = temp();
+          line(negative + " = icmp slt i32 " + length.operand + ", 0");
+          final String fail = label("check.fail");
+          final String ok = label("check.ok");
+          branch(new Value(null, negative), fail, ok);
+          startBlock(fail);
+          line("call void @abort()");
+          line("unreachable");
+          startBlock(ok);
+          final String wide = temp();
+          line(wide + " = sext i32 " + length.operand + " to i64");
+          line(array + " = call ptr @sj_calloc(i64 " + wide + ", i64 "
+              + allocationSize(element) + ")");
+        }
+        value = new Value(arrayType, array);
+        handled = true;
         return false;
       }
 
       @Override
       public boolean visit(final ClassInstanceCreation node) {
-        // TODO
+        // %object = call ptr @sj_calloc(i64 1, i64 sizeof(%class.<name>))
+        final String name = ((TypeDeclaration) symbols.get(node)).getName()
+            .getIdentifier();
+        final String object = temp();
+        line(object + " = call ptr @sj_calloc(i64 1, i64 ptrtoint (ptr "
+            + "getelementptr (" + classType(name) + ", ptr null, i32 1) to i64))");
+        // %isnull = icmp eq ptr %object, null
+        // br i1 %isnull, label %fail, label %ok
+        final String isnull = temp();
+        line(isnull + " = icmp eq ptr " + object + ", null");
+        final String fail = label("check.fail");
+        final String ok = label("check.ok");
+        branch(new Value(null, isnull), fail, ok);
+        startBlock(fail);
+        line("call void @abort()");
+        line("unreachable");
+        startBlock(ok);
+        value = new Value(requireType(node), object);
+        handled = true;
         return false;
       }
     }
