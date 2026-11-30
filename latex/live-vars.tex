@@ -1,5 +1,54 @@
 \documentclass{article}
 \usepackage[a4paper,margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+
+\newcommand{\IN}{\mathrm{IN}}
+\newcommand{\OUT}{\mathrm{OUT}}
+\newcommand{\DEF}{\mathrm{DEF}}
+\newcommand{\USE}{\mathrm{USE}}
+\newcommand{\JOIN}{\mathrm{JOIN}}
+\newcommand{\PHI}{\mathrm{PHIUSE}}
+\newcommand{\succs}{\mathrm{succ}}
+\newcommand{\var}[1]{\texttt{\%#1}}
+
+\lstdefinestyle{cpp}{
+  language=C++,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!40!black},
+  stringstyle=\color{red!50!black},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  numbersep=8pt,
+  frame=single,
+  framerule=0.3pt,
+  rulecolor=\color{gray!60},
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  xleftmargin=1.5em,
+  framexleftmargin=1.5em
+}
+
+\lstdefinestyle{llvm}{
+  basicstyle=\ttfamily\small,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  numbersep=8pt,
+  frame=single,
+  framerule=0.3pt,
+  rulecolor=\color{gray!60},
+  columns=fullflexible,
+  keepspaces=true,
+  xleftmargin=1.5em,
+  framexleftmargin=1.5em
+}
 
 \renewcommand{\thesection}{Q\arabic{section}.}
 \renewcommand{\thesubsection}{(\alph{subsection})}
@@ -15,12 +64,386 @@
 
 \subsection{Dataflow Equations}
 
+A variable $x$ is \emph{live} at a program point $p$ if
+there exists a path from $p$ to a use of $x$ along
+which $x$ is not redefined. Live variable analysis is a
+\emph{backward may} analysis.
+
+Every LLVM IR value is in SSA form, so the
+``variables'' are the SSA registers of a function, i.e.,
+its arguments and non-\texttt{void} instructions, while
+constants, labels, and \texttt{void} instructions are
+not variables. By SSA, every variable has exactly one
+definition.
+
+For a basic block $B$, let
+\begin{itemize}
+  \item $\DEF[B]$ be the set of variables defined in
+    $B$, and
+  \item $\USE[B]$ be the set of variables used in $B$
+    before being defined in $B$.
+\end{itemize}
+The transfer function and the join function are
+\begin{align}
+  \IN[B]  &= \USE[B] \cup \bigl(\OUT[B] - \DEF[B]\bigr),
+    \label{eq:in}\\
+  \OUT[B] &= \JOIN_{S \in \succs(B)} \IN[S], \label{eq:out}
+\end{align}
+with $\OUT[B] = \emptyset$ for an exit block (i.e., one
+with no successors). All sets start empty, and the
+equations are applied repeatedly until a fixed point is
+reached. The join uses $\cup$ because the analysis is a
+\emph{may} analysis.
+
+Equation~\eqref{eq:in} can equivalently be computed one
+instruction at a time, walking the block backward from
+its end. For an instruction $I$ with defined variable
+$\mathit{def}(I)$---empty if $I$ returns nothing---and
+operand variables $\mathit{use}(I)$,
+\begin{equation}
+  \mathit{live}_{\text{before}}(I) =
+    \bigl(\mathit{live}_{\text{after}}(I) -
+      \mathit{def}(I)\bigr) \cup \mathit{use}(I).
+  \label{eq:inst}
+\end{equation}
+Here, $\mathit{live}_{\text{before}}(I)$ stands for the
+set of live variables before $I$, and
+$\mathit{live}_{\text{after}}(I)$ for the set of live
+variables after $I$. Starting from $\OUT[B]$ at the end
+of the block and applying~\eqref{eq:inst} to the
+instructions in reverse order yields exactly $\IN[B]$.
+
+In~\eqref{eq:out}, $\JOIN$ is taken over the successors
+$S$ of $B$. Without $\phi$-nodes, it is simply
+$\bigcup_{S \in \succs(B)} \IN[S]$. A $\phi$-node,
+however, needs special care. A $\phi$-node at the top of
+block $S$,
+\[
+  \var{x} = \texttt{phi}\ [\,v_1, P_1\,], \dots,
+    [\,v_k, P_k\,],
+\]
+uses $v_j$ only on the edge $P_j \to S$, not at the
+start of $S$. If $v_1, \dots, v_k$ were ordinary uses in
+$S$, then, e.g., $v_1$ would be live on the edge from
+$P_2$ as well, which is wrong. Thus \var{x} belongs to
+$\DEF[S]$, but $v_1, \dots, v_k$ are not in $\USE[S]$.
+Instead, each $v_j$ is attached to its incoming edge:
+\[
+  \PHI[S, B] = \{\, v_j \mid \text{a } \phi
+    \text{ in } S \text{ has incoming pair }
+    [\,v_j, B\,] \text{ and } v_j
+    \text{ is a variable} \,\}.
+\]
+Then $\JOIN$ in~\eqref{eq:out} becomes
+\begin{equation}
+  \OUT[B] = \bigcup_{S \in \succs(B)}
+    \bigl(\IN[S] \cup \PHI[S, B]\bigr).
+  \label{eq:join}
+\end{equation}
+Since \var{x} is in $\DEF[S]$, it never appears in
+$\IN[S]$; the $\phi$-defined value is live only from the
+top of $S$ downward.
+
 \subsection{Understanding The Results}
+
+The expected output in \texttt{test\_live\_vars.py} is
+exactly the fixed point of~\eqref{eq:in}
+and~\eqref{eq:join} for every function in
+\texttt{cases.ll}. We check each function below.
+
+\subsubsection*{\texttt{@diamond}}
+
+\begin{lstlisting}[style=llvm]
+define i32 @diamond(i1 %cond, i32 %a, i32 %b) {
+entry:
+  br i1 %cond, label %left, label %right
+left:
+  br label %merge
+right:
+  br label %merge
+merge:
+  %x = phi i32 [ %a, %left ], [ %b, %right ]
+  ret i32 %x
+}
+\end{lstlisting}
+
+In \var{merge}, \texttt{ret} uses \var{x}, but \var{x}
+is defined by the $\phi$ above it, so
+$\IN[\var{merge}] = \emptyset$. Since \var{merge} has no
+successors, $\OUT[\var{merge}] = \emptyset$ as well.
+
+By~\eqref{eq:join}, \var{a} is live only on the edge
+\var{left}$\to$\var{merge}, and \var{b} only on
+\var{right}$\to$\var{merge}:
+\[
+  \OUT[\var{left}] = \PHI[\var{merge}, \var{left}]
+    = \{\var{a}\}, \qquad
+  \OUT[\var{right}] = \PHI[\var{merge}, \var{right}]
+    = \{\var{b}\}.
+\]
+Both blocks contain only \texttt{br} to a label, so
+$\IN = \OUT$ for each.
+
+\var{entry} has two successors, and the join takes their
+union, i.e.,
+$\OUT[\var{entry}] = \{\var{a}\} \cup \{\var{b}\}
+= \{\var{a}, \var{b}\}$, even though each is used on
+only one path---this is the \emph{may} part of the
+analysis. The branch uses \var{cond}, so
+$\IN[\var{entry}] = \{\var{cond}, \var{a}, \var{b}\}$.
+
+\subsubsection*{\texttt{@loop}}
+
+\begin{lstlisting}[style=llvm]
+define i32 @loop(i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %next = add i32 %i, 1
+  %done = icmp eq i32 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 %i
+}
+\end{lstlisting}
+
+For \var{loop},
+$\DEF[\var{loop}] = \{\var{i}, \var{next}, \var{done}\}$.
+Walking backward, \texttt{br} uses \var{done},
+\texttt{icmp} uses \var{next} and \var{n}, and
+\texttt{add} uses \var{i}; all but \var{n} are defined
+earlier in the block, so
+$\USE[\var{loop}] = \{\var{n}\}$. For the $\phi$,
+$\PHI[\var{loop}, \var{entry}] = \emptyset$ since
+\texttt{0} is a constant, and
+$\PHI[\var{loop}, \var{loop}] = \{\var{next}\}$.
+
+Because of the back edge \var{loop}$\to$\var{loop}, the
+fixed point needs more than one pass. Visiting
+\var{exit}, \var{loop}, \var{entry} in this order with
+empty initial sets:
+
+\begin{center}
+\begin{tabular}{ccccccc}
+\toprule
+ & \multicolumn{2}{c}{\var{exit}}
+ & \multicolumn{2}{c}{\var{loop}}
+ & \multicolumn{2}{c}{\var{entry}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Pass & $\OUT$ & $\IN$ & $\OUT$ & $\IN$ & $\OUT$ & $\IN$ \\
+\midrule
+1 & $\emptyset$ & $\{\var{i}\}$
+  & $\{\var{i}, \var{next}\}$ & $\{\var{n}\}$
+  & $\{\var{n}\}$ & $\{\var{n}\}$ \\
+2 & $\emptyset$ & $\{\var{i}\}$
+  & $\{\var{n}, \var{i}, \var{next}\}$ & $\{\var{n}\}$
+  & $\{\var{n}\}$ & $\{\var{n}\}$ \\
+3 & \multicolumn{6}{c}{no change} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+In pass 1, $\IN[\var{loop}]$ is still empty when
+\var{loop} reads it, so \var{n} reaches
+$\OUT[\var{loop}]$ only in pass 2. In the final result,
+\var{i} is live-out of \var{loop} because \var{exit}
+returns it, \var{next} because the $\phi$ reads it along
+the back edge, and \var{n} because the next iteration
+compares against it. \var{done} is used only inside
+\var{loop}, so it is not live-out. Note that \var{i} is
+not live-in to \var{loop} even though it is used there,
+since the $\phi$ defines it at the top of the block.
+
+\subsubsection*{\texttt{@memory}}
+
+\begin{lstlisting}[style=llvm]
+define i32 @memory(i32 %x) {
+entry:
+  %slot = alloca i32
+  store i32 %x, ptr %slot
+  %value = load i32, ptr %slot
+  ret i32 %value
+}
+\end{lstlisting}
+
+Applying~\eqref{eq:inst} backward from
+$\OUT[\var{entry}] = \emptyset$, the live set becomes
+$\{\var{value}\}$ before \texttt{ret},
+$\{\var{slot}\}$ before \texttt{load},
+$\{\var{x}, \var{slot}\}$ before \texttt{store}, and
+$\{\var{x}\}$ before \texttt{alloca}. Thus
+$\IN[\var{entry}] = \{\var{x}\}$.
+
+The analysis tracks SSA registers, not memory.
+\texttt{store} returns nothing, so it defines no
+variable, and the value kept in the stack slot is not a
+variable. Liveness flows through the pointer \var{slot}
+instead.
+
+\subsubsection*{\texttt{@unnamed}}
+
+\begin{lstlisting}[style=llvm]
+define i32 @unnamed(i32 %0) {
+  %2 = add i32 %0, 1
+  ret i32 %2
+}
+\end{lstlisting}
+
+The entry block has no label, so LLVM numbers it as
+\var{1}, after the argument \var{0}. Walking backward,
+\texttt{ret} makes \var{2} live, and \texttt{add} removes
+\var{2} and adds \var{0}; the constant \texttt{1} is
+ignored. Thus $\IN[\var{1}] = \{\var{0}\}$ and
+$\OUT[\var{1}] = \emptyset$. This shows that the analysis
+works for unnamed values as well.
 
 \section{Implementation}
 
 \subsection{Segments of \texttt{LiveVars.cpp}}
 
+\subsubsection*{Variables (lines 17--22)}
+
+\begin{lstlisting}[style=cpp,firstnumber=17]
+  using ValueSet = SmallPtrSet<const Value *, 32>;
+
+  bool tracked(const Value *V)
+  {
+    return isa<Argument>(V) || (isa<Instruction>(V) && !V->getType()->isVoidTy());
+  }
+\end{lstlisting}
+
+A dataflow fact is a set of \texttt{Value} pointers.
+\texttt{tracked} decides what a variable is: an argument
+or a non-\texttt{void} instruction. Constants, labels,
+and \texttt{void} instructions are excluded, as described
+in Q1.
+
+\subsubsection*{Fixed-point loop (lines 72--77, 99--106)}
+
+\begin{lstlisting}[style=cpp,firstnumber=72]
+      DenseMap<const BasicBlock *, ValueSet> In, Out;
+      bool Changed;
+      do
+      {
+        Changed = false;
+        for (const BasicBlock *const B : post_order(&F.getEntryBlock()))
+\end{lstlisting}
+\begin{lstlisting}[style=cpp,firstnumber=99]
+          if (NewIn != In[B] || NewOut != Out[B])
+          {
+            In[B] = std::move(NewIn);
+            Out[B] = std::move(NewOut);
+            Changed = true;
+          }
+        }
+      } while (Changed);
+\end{lstlisting}
+
+\texttt{In} and \texttt{Out} hold $\IN[B]$ and
+$\OUT[B]$. \texttt{DenseMap::operator[]} creates an empty
+set the first time a block is accessed, which gives the
+initial value $\emptyset$. Each pass recomputes the
+equations for every block, and the loop stops when a
+whole pass changes nothing, i.e., a fixed point.
+
+Blocks are visited in post-order, where a block usually
+comes after its successors. For a backward analysis,
+this lets $\OUT[B]$ read up-to-date $\IN[S]$, so the loop
+converges faster; it does not change the result.
+
+\subsubsection*{Join function (lines 79--88)}
+
+\begin{lstlisting}[style=cpp,firstnumber=79]
+          ValueSet NewOut;
+          for (const BasicBlock *const Succ : successors(B))
+          {
+            NewOut.insert(In[Succ].begin(), In[Succ].end());
+
+            for (const PHINode &Phi : Succ->phis())
+              for (unsigned i = 0; i < Phi.getNumIncomingValues(); ++i)
+                if (Phi.getIncomingBlock(i) == B && tracked(Phi.getIncomingValue(i)))
+                  NewOut.insert(Phi.getIncomingValue(i));
+          }
+\end{lstlisting}
+
+This implements~\eqref{eq:join}. \texttt{NewOut} starts
+empty, so a block with no successors gets
+$\OUT[B] = \emptyset$. For each successor $S$, line 82
+adds $\IN[S]$, and lines 84--87 add $\PHI[S, B]$: an
+incoming value of a $\phi$ in $S$ is added only if its
+incoming block is $B$ and it is a variable.
+
+\subsubsection*{Transfer function (lines 89--98)}
+
+\begin{lstlisting}[style=cpp,firstnumber=89]
+          ValueSet NewIn = NewOut;
+          for (auto i = B->rbegin(); i != B->rend(); ++i)
+          {
+            const Instruction &Inst = *i;
+            NewIn.erase(&Inst);
+            if (!isa<PHINode>(Inst))
+              for (const Use &Operand : Inst.operands())
+                if (tracked(Operand.get()))
+                  NewIn.insert(Operand.get());
+          }
+\end{lstlisting}
+
+This implements~\eqref{eq:in} through~\eqref{eq:inst}.
+Starting from $\OUT[B]$ (line 89), the block is walked
+in reverse. In LLVM, an instruction \emph{is} the value
+it defines, so line 93 removes $\mathit{def}(I)$, and
+lines 95--97 add $\mathit{use}(I)$. Line 94 skips the
+operands of $\phi$-nodes, since they are already handled
+by the join; the $\phi$ result is still removed by line
+93, so it belongs to $\DEF[B]$.
+
+\subsubsection*{Printing (lines 24--65, 108)}
+
+After the fixed point, \texttt{printLiveVars} prints
+$\IN[B]$ and $\OUT[B]$ for each block.
+\texttt{SmallPtrSet} has no stable order, so it first
+collects arguments and instructions in program order
+and prints each set in that order. This makes the output
+deterministic, so that the test can compare it as a
+string.
+
 \subsection{Explaining Why The Source Code Is Correct}
+
+\textbf{The equations are right.} The join function and
+the transfer function implement~\eqref{eq:join}
+and~\eqref{eq:in}. For $B = I_1; \dots; I_n$, the
+transfer function computes
+$f_{I_1}(\cdots f_{I_n}(\OUT[B]))$, where $f_I$ is the
+rule in~\eqref{eq:inst}. A variable is in this set
+exactly when either it is used by some $I_k$ and not
+defined by any earlier $I_j$, i.e., it is in $\USE[B]$,
+or it is in $\OUT[B]$ and not defined by any $I_j$,
+i.e., it is in $\OUT[B] - \DEF[B]$.
+
+\textbf{The loop terminates at the least fixed point.}
+Each set is a subset of the finite set of variables in
+the function. Both equations are monotone: a larger
+$\OUT[B]$ gives a larger $\IN[B]$, and a larger $\IN[S]$
+gives a larger $\OUT[B]$. Starting from $\emptyset$, the
+sets can only grow, so the loop stops after finitely many
+passes. When it stops, every block satisfies the
+equations, so the result is a fixed point. Since it
+starts from $\emptyset$, it is the least one, i.e., no
+variable is reported live unless some path leads to its
+use. The visit order only affects how many passes are
+needed.
+
+\textbf{The results match.} In Q1, the fixed point of
+the same equations was computed by hand for every
+function in \texttt{cases.ll}, and it is identical to
+the expected output in \texttt{test\_live\_vars.py}.
+
+\textbf{Assumption.} \texttt{post\_order} visits only
+blocks reachable from the entry, while
+\texttt{printLiveVars} looks up every block. Thus the
+code assumes that every block is reachable, which holds
+for \texttt{cases.ll}; otherwise, \texttt{In.find(\&B)}
+would return \texttt{end()}.
 
 \end{document}
