@@ -16,7 +16,7 @@
         "**/sjc-typechecker/**/*.java",
         "**/sjc-ll-gen/**/*.java",
         "**/live-vars/**/*.java",
-        "**/constant-prop/**/*.java"
+        "**/constant-prop/*.java"
     ],
     "[json]": {
         "editor.formatOnSave": false,
