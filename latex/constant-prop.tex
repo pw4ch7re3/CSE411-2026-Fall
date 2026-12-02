@@ -16,6 +16,7 @@
 \newcommand{\val}{\mathit{val}}
 \newcommand{\fold}{\mathit{fold}}
 \newcommand{\var}[1]{\texttt{\%#1}}
+\newcommand{\fact}[2]{\langle #1, #2 \rangle}
 
 \lstdefinestyle{cpp}{
   language=C++,
@@ -66,17 +67,20 @@
 \subsection{Dataflow Equations}
 
 A variable $x$ has a \emph{constant} value $c$ at a
-program point $p$ if $x$ holds $c$ on every path from
-the entry to $p$. Constant propagation is a
+program point $p$ if, on every path from the entry to
+$p$ along which a definition of $x$ reaches $p$, the
+value of $x$ is $c$. Constant propagation is a
 \emph{forward must} analysis.
 
-As in the previous assignment, the ``variables'' are the
-SSA registers of a function, i.e., its arguments and
-non-\texttt{void} instructions. A dataflow fact is a set
-$S$ of pairs $x = c$, e.g.,
-$\{\var{x} = 7, \var{sum} = 12\}$, in which each variable
-appears at most once. A variable that is not in $S$ is
-\emph{not a constant} (NAC) at that point.
+The ``variables'' are the SSA registers of a function,
+i.e., its arguments and non-\texttt{void} instructions.
+A pair $\fact{x}{c}$ states that variable $x$ has
+constant $c$, and is called a \emph{fact}. A dataflow
+value is a set $S$ of facts in which each variable
+appears at most once, e.g.,
+$\{\fact{\var{x}}{7}, \fact{\var{sum}}{12}\}$. A variable
+that does not appear in $S$ is \emph{not a constant}
+(NAC) at that point.
 
 For a basic block $B$, the join function and the
 transfer function are
@@ -87,15 +91,21 @@ transfer function are
 \end{align}
 with $\IN[B] = \emptyset$ for the entry block, since
 nothing is known about the arguments. The join uses
-$\cap$ because the analysis is a \emph{must} analysis: a
-fact $x = c$ survives a merge only if every predecessor
-has the same fact. In terms of a single variable, this
-is the usual meet
+$\cap$ because the analysis is a \emph{must} analysis.
+In detail, a fact $\fact{x}{c}$ survives a merge, i.e.,
+is in $\IN[B]$, only if $\fact{x}{c} \in \OUT[P]$ for
+every predecessor $P$ of $B$. In terms of a single
+variable, this is the usual meet
 \[
   c \wedge c = c, \qquad
-  c_1 \wedge c_2 = \NAC \ (c_1 \neq c_2), \qquad
+  \text{if } c_1 \neq c_2 \text{ then }
+    c_1 \wedge c_2 = \NAC, \qquad
   c \wedge \NAC = \NAC.
 \]
+Here, $\wedge$ combines the values of $x$ that arrive
+from different predecessors. It outputs $c$ if every
+predecessor gives the same constant $c$, and $\NAC$
+otherwise.
 
 $F_B$ in~\eqref{eq:out} is computed one instruction at a
 time, walking the block forward from its start. For a
@@ -104,24 +114,26 @@ variable $u$, let
   \val_S(u) =
   \begin{cases}
     u     & \text{if $u$ is a literal constant,}\\
-    c     & \text{if } (u = c) \in S,\\
+    c     & \text{if } \fact{u}{c} \in S,\\
     \NAC  & \text{otherwise.}
   \end{cases}
 \]
-For an instruction $I$ that defines $x = \mathit{op}(u_1,
-\dots, u_n)$,
+For an instruction $I$ that defines
+$x = \mathit{op}(u_1, \dots, u_n)$ with an $n$-ary
+operator $\mathit{op}$,
 \begin{equation}
   S_{\text{after}}(I) =
     \bigl(S_{\text{before}}(I) - \KILL(I)\bigr) \cup
     \GEN(I),
   \label{eq:inst}
 \end{equation}
-where $\KILL(I)$ is every fact about $x$, and
+where $\KILL(I) = \{\, \fact{x}{c} \mid c \text{ is a
+constant} \,\}$ is every fact about $x$, and
 \[
   \GEN(I) =
   \begin{cases}
-    \{\, x = \fold(\mathit{op}, \val_S(u_1), \dots,
-      \val_S(u_n)) \,\}
+    \{\, \fact{x}{\fold(\mathit{op}, \val_S(u_1), \dots,
+      \val_S(u_n))} \,\}
       & \text{if $I$ is pure and every $\val_S(u_j)$ is a constant,}\\
     \emptyset & \text{otherwise.}
   \end{cases}
@@ -150,24 +162,71 @@ must be evaluated at the end of $P_j$, not in $\IN[B]$:
 If $v_j$ were evaluated in $\IN[B]$, a constant that
 holds on only one edge would already be lost by the
 $\cap$ in~\eqref{eq:in}. If the meet is a constant $c$,
-the $\phi$ generates $\var{x} = c$; otherwise it
+the $\phi$ generates $\fact{\var{x}}{c}$; otherwise it
 generates nothing.
 
 All $\OUT[B]$ start empty, and the equations are applied
 repeatedly until a fixed point is reached. Then every
-instruction $x$ with $(x = c) \in \OUT[B]$, where $B$ is
-the block that defines $x$, is replaced by $c$.
+instruction $x$ with $\fact{x}{c} \in \OUT[B]$, where $B$
+is the block that defines $x$, is replaced by $c$.
 
 \subsection{Understanding The Results}
 
 The pass repeats two steps until the IR stops changing:
 solve~\eqref{eq:in}--\eqref{eq:phi}, then replace
 constants, fold constant branches, and remove unreachable
-blocks. We call one repetition a \emph{round}. The final
-IR passes every check in \texttt{test\_constant\_prop.py},
-and both the original and the optimized \texttt{cases.ll}
-return 0 under \texttt{lli}. We check each function
-below.
+blocks. We call one repetition a \emph{round}. Within a
+round, the solver visits the blocks in layout order and
+repeats this \emph{sweep} until no $\IN$ or $\OUT$
+changes. Table~\ref{tab:summary} summarizes all
+functions in \texttt{cases.ll}. The final IR passes every
+check in \texttt{test\_constant\_prop.py}, and both the
+original and the optimized \texttt{cases.ll} return 0
+under \texttt{lli}.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+Function & Result \\
+\midrule
+\texttt{@straight}        & \texttt{ret i32 24} \\
+\texttt{@branch}          & \texttt{ret i32 42} \\
+\texttt{@unknown}         & unchanged \\
+\texttt{@backwards\_order}& \texttt{ret i32 18} \\
+\texttt{@same\_phi}       & \texttt{ret i32 6} \\
+\texttt{@edge\_constants} & \texttt{ret i32 9} \\
+\texttt{@different\_edges}& $\phi$ of \texttt{7} and \texttt{8} \\
+\texttt{@overflow}        & \texttt{ret i32 -2147483648} \\
+\texttt{@loop}            & unchanged \\
+\texttt{@write\_cell}     & unchanged \\
+\texttt{@memory}          & unchanged \\
+\texttt{@write\_pointer}  & unchanged \\
+\texttt{@escaping\_slot}  & unchanged \\
+\texttt{@main}            & unchanged \\
+\bottomrule
+\end{tabular}
+\caption{Results for every function in \texttt{cases.ll}.}
+\label{tab:summary}
+\end{table}
+
+For each function below, we show the
+input IR, $\IN$ and $\OUT$ of every block at the fixed
+point of round 1, and the output IR.
+
+\subsubsection*{\texttt{@cell}}
+
+\begin{lstlisting}[style=llvm]
+@cell = global i32 0
+\end{lstlisting}
+
+\texttt{@cell} is a global variable used by
+\texttt{@write\_cell} and \texttt{@memory}. As an
+operand, \texttt{@cell} is a \texttt{Constant}, but it
+stands for the \emph{address} of the variable, not its
+contents. The contents live in memory, which the
+analysis does not track, so no fact ever mentions the
+value stored in \texttt{@cell}.
 
 \subsubsection*{\texttt{@straight}}
 
@@ -183,16 +242,43 @@ entry:
 }
 \end{lstlisting}
 
-Before the analysis, \var{slot} is promoted to an SSA
-register (mem2reg), so \var{x} is replaced by
-\texttt{7}. Applying~\eqref{eq:inst} forward from
-$\IN[\var{entry}] = \emptyset$, \texttt{add} generates
-$\var{sum} = 12$, and \texttt{mul} reads it and generates
-$\var{result} = 24$. Thus
-$\OUT[\var{entry}] = \{\var{sum} = 12, \var{result} = 24\}$,
-and the function becomes \texttt{ret i32 24} with no
-\texttt{alloca}, \texttt{load}, \texttt{store},
-\texttt{add}, or \texttt{mul} left.
+Before the analysis, \var{slot} has a \texttt{load} user
+and does not escape, so it is promoted to an SSA
+register (mem2reg). The \texttt{alloca}, \texttt{store},
+and \texttt{load} disappear, and \var{x} is replaced by
+the stored value \texttt{7}. The block then contains
+\texttt{\%sum = add i32 7, 5}, \texttt{\%result = mul
+i32 \%sum, 2}, and \texttt{ret}.
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\{\fact{\var{sum}}{12}, \fact{\var{result}}{24}\}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Applying~\eqref{eq:inst} forward from
+$\IN[\var{entry}] = \emptyset$, \texttt{add} has two
+literal operands, so it generates
+$\fact{\var{sum}}{12}$. \texttt{mul} reads
+$\val(\var{sum}) = 12$ and the literal \texttt{2}, so it
+generates $\fact{\var{result}}{24}$. \texttt{ret} is a
+terminator and generates nothing. Both \var{sum} and
+\var{result} are in the same fixed point, so they are
+replaced together:
+
+\begin{lstlisting}[style=llvm]
+define i32 @straight() {
+entry:
+  ret i32 24
+}
+\end{lstlisting}
+
+No \texttt{alloca}, \texttt{load}, \texttt{store},
+\texttt{add}, or \texttt{mul} is left.
 
 \subsubsection*{\texttt{@branch}}
 
@@ -211,12 +297,30 @@ merge:
 }
 \end{lstlisting}
 
-In round 1, \texttt{icmp} generates
-$\var{condition} = \texttt{true}$, and this fact flows to
-every block. However, the equations do not know that the
-edge to \var{no} is never taken. Both \var{yes} and
-\var{no} are predecessors of \var{merge}, so
-by~\eqref{eq:phi},
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\{\fact{\var{condition}}{\texttt{true}}\}$ \\
+\var{yes} & $\{\fact{\var{condition}}{\texttt{true}}\}$ & $\{\fact{\var{condition}}{\texttt{true}}\}$ \\
+\var{no} & $\{\fact{\var{condition}}{\texttt{true}}\}$ & $\{\fact{\var{condition}}{\texttt{true}}\}$ \\
+\var{merge} & $\{\fact{\var{condition}}{\texttt{true}}\}$ & $\{\fact{\var{condition}}{\texttt{true}}\}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\texttt{icmp eq i32 3, 3} has two literal operands, so
+it generates $\fact{\var{condition}}{\texttt{true}}$.
+This fact is in $\OUT[\var{entry}]$, and since
+\var{entry} is the only predecessor of \var{yes} and
+\var{no}, it flows into both. \var{merge} has two
+predecessors with the same fact, so it survives the
+$\cap$ as well.
+
+However, the equations do not know that the edge to
+\var{no} is never taken. Both \var{yes} and \var{no} are
+predecessors of \var{merge}, so by~\eqref{eq:phi},
 $\val(\var{x}) = 42 \wedge 99 = \NAC$. This is the
 expected answer of the equations, which do not
 distinguish paths.
@@ -237,8 +341,28 @@ Round & What happens \\
 \bottomrule
 \end{tabular}
 \end{center}
-The result is \texttt{ret i32 42} with no
-\texttt{br i1} and no \texttt{ret i32 99}.
+In round 2, \texttt{removeUnreachableBlocks} deletes
+\var{no}, which removes the incoming pair
+\texttt{[ 99, \%no ]}. A $\phi$ with a single incoming
+value is replaced by that value, so \var{x} becomes
+\texttt{42} before the analysis of round 2 runs:
+
+\begin{lstlisting}[style=llvm]
+define i32 @branch() {
+entry:
+  br label %yes
+
+yes:
+  br label %merge
+
+merge:
+  ret i32 42
+}
+\end{lstlisting}
+
+There is no \texttt{br i1} and no \texttt{ret i32 99}.
+The empty block \var{yes} remains, since the pass does
+not merge blocks.
 
 \subsubsection*{\texttt{@unknown}}
 
@@ -256,12 +380,27 @@ merge:
 }
 \end{lstlisting}
 
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\emptyset$ \\
+\var{yes} & $\emptyset$ & $\emptyset$ \\
+\var{no} & $\emptyset$ & $\emptyset$ \\
+\var{merge} & $\emptyset$ & $\emptyset$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
 \var{condition} and \var{x} are arguments, so they are
-NAC. By~\eqref{eq:phi},
-$\val(\var{value}) = \NAC \wedge 8 = \NAC$, and every set
-is empty. The function is unchanged, which is correct:
-\texttt{main} calls it with both branch outcomes and
-expects 17 and 8.
+NAC, and the \texttt{br} in \var{entry} cannot be
+folded. By~\eqref{eq:phi},
+$\val(\var{value}) = \val_{\OUT[\var{yes}]}(\var{x})
+\wedge \val_{\OUT[\var{no}]}(\texttt{8}) = \NAC \wedge 8
+= \NAC$, and every set is empty. The function is
+unchanged. This is correct: \texttt{@main}
+calls it with both branch outcomes and expects 17 and 8.
 
 \subsubsection*{\texttt{@backwards\_order}}
 
@@ -278,6 +417,18 @@ definition:
 }
 \end{lstlisting}
 
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\emptyset$ \\
+\var{use} & $\{\fact{\var{value}}{6}\}$ & $\{\fact{\var{result}}{18}, \fact{\var{value}}{6}\}$ \\
+\var{definition} & $\emptyset$ & $\{\fact{\var{value}}{6}\}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
 The blocks are laid out as \var{entry}, \var{use},
 \var{definition}, but control flows from \var{entry} to
 \var{definition} to \var{use}. Visiting the blocks in
@@ -289,39 +440,96 @@ layout order with empty initial sets:
  & \multicolumn{2}{c}{\var{use}}
  & \multicolumn{2}{c}{\var{definition}} \\
 \cmidrule(lr){2-3}\cmidrule(lr){4-5}
-Pass & $\IN$ & $\OUT$ & $\IN$ & $\OUT$ \\
+Sweep & $\IN$ & $\OUT$ & $\IN$ & $\OUT$ \\
 \midrule
 1 & $\emptyset$ & $\emptyset$
-  & $\emptyset$ & $\{\var{value} = 6\}$ \\
-2 & $\{\var{value} = 6\}$
-  & $\{\var{value} = 6, \var{result} = 18\}$
-  & $\emptyset$ & $\{\var{value} = 6\}$ \\
+  & $\emptyset$ & $\{\fact{\var{value}}{6}\}$ \\
+2 & $\{\fact{\var{value}}{6}\}$
+  & $\{\fact{\var{result}}{18}, \fact{\var{value}}{6}\}$
+  & $\emptyset$ & $\{\fact{\var{value}}{6}\}$ \\
 3 & \multicolumn{4}{c}{no change} \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-In pass 1, $\OUT[\var{definition}]$ is still empty when
-\var{use} reads it, so $\var{result} = 18$ appears only
-in pass 2. A single scan in textual order is not enough;
-the equations must be iterated to a fixed point. The
-result is \texttt{ret i32 18}.
+In sweep 1, $\OUT[\var{definition}]$ is still empty when
+\var{use} reads it, so $\fact{\var{result}}{18}$ appears
+only in sweep 2. A single scan in textual order is not
+enough; the equations must be iterated to a fixed point.
+Note that $\OUT[\var{use}]$ also keeps
+$\fact{\var{value}}{6}$, since a fact passes through a
+block that does not redefine its variable:
+
+\begin{lstlisting}[style=llvm]
+define i32 @backwards_order() {
+entry:
+  br label %definition
+
+use:
+  ret i32 18
+
+definition:
+  br label %use
+}
+\end{lstlisting}
 
 \subsubsection*{\texttt{@same\_phi}}
 
 \begin{lstlisting}[style=llvm]
+define i32 @same_phi(i1 %condition) {
+entry:
+  br i1 %condition, label %yes, label %no
+yes:
+  br label %merge
+no:
+  br label %merge
 merge:
   %value = phi i32 [ 5, %yes ], [ 5, %no ]
   %result = add i32 %value, 1
   ret i32 %result
+}
 \end{lstlisting}
 
-By~\eqref{eq:phi}, $\val(\var{value}) = 5 \wedge 5 = 5$,
-and then \texttt{add} generates $\var{result} = 6$ in the
-same block. The branch on the unknown \var{condition}
-stays, but the result is \texttt{ret i32 6}: the value is
-constant along \emph{both} paths, which is exactly what a
-must analysis proves.
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\emptyset$ \\
+\var{yes} & $\emptyset$ & $\emptyset$ \\
+\var{no} & $\emptyset$ & $\emptyset$ \\
+\var{merge} & $\emptyset$ & $\{\fact{\var{value}}{5}, \fact{\var{result}}{6}\}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\var{condition} is an argument, so the branch cannot be
+folded and both \var{yes} and \var{no} stay reachable.
+By~\eqref{eq:phi},
+$\val(\var{value}) = 5 \wedge 5 = 5$, so the $\phi$
+generates $\fact{\var{value}}{5}$, and \texttt{add} then
+generates $\fact{\var{result}}{6}$ in the same block. The
+value is constant along \emph{both} paths, which is
+exactly what a must analysis proves:
+
+\begin{lstlisting}[style=llvm]
+define i32 @same_phi(i1 %condition) {
+entry:
+  br i1 %condition, label %yes, label %no
+
+yes:
+  br label %merge
+
+no:
+  br label %merge
+
+merge:
+  ret i32 6
+}
+\end{lstlisting}
+
+The branch on the unknown \var{condition} stays, but the
+function always returns 6.
 
 \subsubsection*{\texttt{@edge\_constants}}
 
@@ -344,27 +552,111 @@ exit:
 }
 \end{lstlisting}
 
-Here $\OUT[\var{left}] = \{\var{a} = 7\}$ and
-$\OUT[\var{right}] = \{\var{b} = 7\}$. Since \var{a} is
-defined only on the left path and \var{b} only on the
-right path, \eqref{eq:in} gives
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\emptyset$ \\
+\var{left} & $\emptyset$ & $\{\fact{\var{a}}{7}\}$ \\
+\var{right} & $\emptyset$ & $\{\fact{\var{b}}{7}\}$ \\
+\var{join} & $\emptyset$ & $\{\fact{\var{v}}{7}\}$ \\
+\var{exit} & $\{\fact{\var{v}}{7}\}$ & $\{\fact{\var{v}}{7}, \fact{\var{result}}{9}\}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\texttt{add i32 3, 4} and \texttt{mul i32 7, 1} are
+folded, so $\OUT[\var{left}] = \{\fact{\var{a}}{7}\}$ and
+$\OUT[\var{right}] = \{\fact{\var{b}}{7}\}$. Since
+\var{a} is defined only on the left path and \var{b}
+only on the right path, \eqref{eq:in} gives
 $\IN[\var{join}] = \emptyset$. If the $\phi$ were
 evaluated in $\IN[\var{join}]$, both operands would be
 NAC. By~\eqref{eq:phi}, however, \var{a} is read from
 $\OUT[\var{left}]$ and \var{b} from $\OUT[\var{right}]$,
 so $\val(\var{v}) = 7 \wedge 7 = 7$. The new fact flows
-through $\IN[\var{exit}] = \OUT[\var{join}] = \{\var{v} = 7\}$,
-and \texttt{add} generates $\var{result} = 9$. The result
-is \texttt{ret i32 9}.
+through $\IN[\var{exit}] = \OUT[\var{join}] =
+\{\fact{\var{v}}{7}\}$, and \texttt{add} generates
+$\fact{\var{result}}{9}$:
+
+\begin{lstlisting}[style=llvm]
+define i32 @edge_constants(i1 %condition) {
+entry:
+  br i1 %condition, label %left, label %right
+
+left:
+  br label %join
+
+right:
+  br label %join
+
+join:
+  br label %exit
+
+exit:
+  ret i32 9
+}
+\end{lstlisting}
 
 \subsubsection*{\texttt{@different\_edges}}
 
-Same shape as \texttt{@edge\_constants}, but
-$\OUT[\var{left}] = \{\var{a} = 7\}$ and
-$\OUT[\var{right}] = \{\var{b} = 8\}$, so
-$\val(\var{v}) = 7 \wedge 8 = \NAC$. The operands are
-replaced by constants, but the $\phi$ itself stays:
-\texttt{\%v = phi i32 [ 7, \%left ], [ 8, \%right ]}.
+\begin{lstlisting}[style=llvm]
+define i32 @different_edges(i1 %condition) {
+entry:
+  br i1 %condition, label %left, label %right
+left:
+  %a = add i32 3, 4
+  br label %join
+right:
+  %b = add i32 3, 5
+  br label %join
+join:
+  %v = phi i32 [ %a, %left ], [ %b, %right ]
+  ret i32 %v
+}
+\end{lstlisting}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\emptyset$ \\
+\var{left} & $\emptyset$ & $\{\fact{\var{a}}{7}\}$ \\
+\var{right} & $\emptyset$ & $\{\fact{\var{b}}{8}\}$ \\
+\var{join} & $\emptyset$ & $\emptyset$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The shape is the same as \texttt{@edge\_constants}, but
+$\OUT[\var{left}] = \{\fact{\var{a}}{7}\}$ and
+$\OUT[\var{right}] = \{\fact{\var{b}}{8}\}$, so
+$\val(\var{v}) = 7 \wedge 8 = \NAC$ and
+$\OUT[\var{join}] = \emptyset$. \var{a} and \var{b} are
+replaced by their constants, but the $\phi$ itself
+stays:
+
+\begin{lstlisting}[style=llvm]
+define i32 @different_edges(i1 %condition) {
+entry:
+  br i1 %condition, label %left, label %right
+
+left:
+  br label %join
+
+right:
+  br label %join
+
+join:
+  %v = phi i32 [ 7, %left ], [ 8, %right ]
+  ret i32 %v
+}
+\end{lstlisting}
+
+This is correct, since \texttt{@main} expects 7 when
+\var{condition} is true and 8 otherwise.
 
 \subsubsection*{\texttt{@overflow}}
 
@@ -376,11 +668,30 @@ entry:
 }
 \end{lstlisting}
 
-Both operands are constants, so \texttt{add} is folded.
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\{\fact{\var{result}}{-2147483648}\}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Both operands are literals, so \texttt{add} is folded.
 With \texttt{nsw}, the overflow produces
 \texttt{poison}, and \texttt{poison} may be replaced by
-any value. Folding to the wrapped value $-2147483648$ is
-therefore a legal refinement, which the test allows.
+any value. LLVM's constant folder returns the wrapped
+value $-2147483648$, which is therefore a legal
+refinement; the test accepts either \texttt{poison} or
+this value:
+
+\begin{lstlisting}[style=llvm]
+define i32 @overflow() {
+entry:
+  ret i32 -2147483648
+}
+\end{lstlisting}
 
 \subsubsection*{\texttt{@loop}}
 
@@ -398,14 +709,71 @@ exit:
 }
 \end{lstlisting}
 
-The $\phi$ merges \texttt{0} from \var{entry} with
-\var{next} from the back edge. \var{next} depends on
-\var{i}, so the back edge carries NAC and
-$\val(\var{i}) = 0 \wedge \NAC = \NAC$. Thus \var{next}
-and \var{done} are NAC too, and every set is empty. This
-is correct: \var{i} takes $0, 1, 2, \dots$, and the
-number of iterations depends on the argument \var{n}.
-\var{n} and \texttt{add i32} remain in the output.
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\emptyset$ \\
+\var{loop} & $\emptyset$ & $\emptyset$ \\
+\var{exit} & $\emptyset$ & $\emptyset$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\var{loop} has two predecessors, \var{entry} and itself.
+In sweep 1, $\OUT[\var{loop}]$ is still $\emptyset$, so
+$\IN[\var{loop}] = \OUT[\var{entry}] \cap
+\OUT[\var{loop}] = \emptyset$. The $\phi$ merges
+\texttt{0} from \var{entry} with \var{next} from the
+back edge, and \var{next} is not in $\OUT[\var{loop}]$,
+so $\val(\var{i}) = 0 \wedge \NAC = \NAC$. Then
+\var{next} depends on \var{i}, and \var{done} depends on
+\var{next} and the argument \var{n}, so both are NAC,
+and the \texttt{br} cannot be folded. Every set stays
+empty.
+
+This is correct: \var{i} takes $0, 1, 2, \dots$, and the
+number of iterations depends on \var{n}. The function is
+unchanged, and \var{n} and \texttt{add i32} remain in the
+output.
+
+\subsubsection*{\texttt{@write\_cell} and \texttt{@write\_pointer}}
+
+\begin{lstlisting}[style=llvm]
+define void @write_cell() {
+entry:
+  store i32 9, ptr @cell
+  ret void
+}
+
+define void @write_pointer(ptr %p) {
+entry:
+  store i32 11, ptr %p
+  ret void
+}
+\end{lstlisting}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\texttt{@write\_cell}: \var{entry} & $\emptyset$ & $\emptyset$ \\
+\texttt{@write\_pointer}: \var{entry} & $\emptyset$ & $\emptyset$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each function has a single block with a \texttt{store}
+and a \texttt{ret void}. Both are \texttt{void}
+instructions, and \texttt{store} has side effects, so
+neither generates a fact, and both $\IN[\var{entry}]$ and
+$\OUT[\var{entry}]$ are $\emptyset$. The two functions
+are unchanged. They matter as callees:
+\texttt{@write\_cell} writes 9 to \texttt{@cell}, and
+\texttt{@write\_pointer} writes 11 through its argument
+\var{p}.
 
 \subsubsection*{\texttt{@memory} and \texttt{@escaping\_slot}}
 
@@ -428,24 +796,172 @@ entry:
 }
 \end{lstlisting}
 
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\texttt{@memory}: \var{entry} & $\emptyset$ & $\emptyset$ \\
+\texttt{@escaping\_slot}: \var{entry} & $\emptyset$ & $\emptyset$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
 The analysis tracks SSA registers, not memory, so a
 \texttt{load} never generates a fact, and neither do
-\texttt{store} and \texttt{call}. This matters here. In
-\texttt{@memory}, \texttt{@write\_cell} overwrites
-\texttt{@cell} with 9, so folding the load to 1 would be
-wrong. In \texttt{@escaping\_slot}, the address of
-\var{slot} is passed to a call, so the \texttt{alloca} is
-not promotable and stays in memory; the load must return
-11. Both functions are unchanged, and every set is empty.
-For the same reason, nothing is folded in
-\texttt{@main}: every call there has side effects, and
-the pass does not look across functions.
+\texttt{store} and \texttt{call}, which have side
+effects. This matters here.
+\begin{itemize}
+  \item In \texttt{@memory}, \texttt{@cell} is a global,
+    not an \texttt{alloca}, so it is not promoted.
+    \texttt{@write\_cell} overwrites \texttt{@cell} with
+    9, so folding the \texttt{load} to the stored value 1
+    would be wrong.
+  \item In \texttt{@escaping\_slot}, the address of
+    \var{slot} is passed to \texttt{@write\_pointer}, so
+    the \texttt{alloca} is not promotable and stays in
+    memory. The \texttt{alloca} itself is also NAC: its
+    only operand (the element count \texttt{1}) is a
+    constant, but the constant folder cannot fold an
+    \texttt{alloca}. The \texttt{load} must return 11,
+    not 1.
+\end{itemize}
+Both functions are unchanged, and \texttt{lli} confirms
+the results 9 and 11.
+
+\subsubsection*{\texttt{@main}}
+
+\begin{lstlisting}[style=llvm]
+define i32 @main() {
+entry:
+  %a = call i32 @straight()
+  %b = call i32 @branch()
+  %c = call i32 @unknown(i1 true, i32 17)
+  %d = call i32 @unknown(i1 false, i32 17)
+  %e = call i32 @loop(i32 4)
+  %f = call i32 @memory()
+  %g = call i32 @backwards_order()
+  %h = call i32 @same_phi(i1 false)
+  %i = call i32 @escaping_slot()
+  %j = call i32 @edge_constants(i1 true)
+  %k = call i32 @edge_constants(i1 false)
+  %l = call i32 @different_edges(i1 true)
+  %m = call i32 @different_edges(i1 false)
+  %a_ok = icmp eq i32 %a, 24
+  %b_ok = icmp eq i32 %b, 42
+  %c_ok = icmp eq i32 %c, 17
+  %d_ok = icmp eq i32 %d, 8
+  %e_ok = icmp eq i32 %e, 4
+  %f_ok = icmp eq i32 %f, 9
+  %g_ok = icmp eq i32 %g, 18
+  %h_ok = icmp eq i32 %h, 6
+  %i_ok = icmp eq i32 %i, 11
+  %j_ok = icmp eq i32 %j, 9
+  %k_ok = icmp eq i32 %k, 9
+  %l_ok = icmp eq i32 %l, 7
+  %m_ok = icmp eq i32 %m, 8
+  %ab = and i1 %a_ok, %b_ok
+  %cd = and i1 %c_ok, %d_ok
+  %ef = and i1 %e_ok, %f_ok
+  %abcd = and i1 %ab, %cd
+  %gh = and i1 %g_ok, %h_ok
+  %abcdef = and i1 %abcd, %ef
+  %ghi = and i1 %gh, %i_ok
+  %jk = and i1 %j_ok, %k_ok
+  %lm = and i1 %l_ok, %m_ok
+  %jklm = and i1 %jk, %lm
+  %existing_ok = and i1 %abcdef, %ghi
+  %ok = and i1 %existing_ok, %jklm
+  %result = select i1 %ok, i32 0, i32 1
+  ret i32 %result
+}
+\end{lstlisting}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Block & $\IN$ & $\OUT$ \\
+\midrule
+\var{entry} & $\emptyset$ & $\emptyset$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\texttt{@main} is a single block of four kinds of
+instructions, and none of them generates a fact:
+\begin{itemize}
+  \item Lines 3--15 call the other functions. A
+    \texttt{call} may have side effects, so it never
+    generates a fact, even when every argument is a
+    literal, e.g., \texttt{@unknown(i1 true, i32 17)}.
+    The pass analyzes one function at a time, so it does
+    not know that \texttt{@straight} now returns 24.
+  \item Lines 16--28 compare each result with its
+    expected value. One operand of each \texttt{icmp} is
+    a \texttt{call} result, which is NAC.
+  \item Lines 29--40 combine the comparisons with
+    \texttt{and}, whose operands are all NAC.
+  \item Line 41 is a \texttt{select} on the NAC \var{ok}.
+\end{itemize}
+The function is unchanged, and \texttt{lli} returns 0
+for both the original and the optimized
+\texttt{cases.ll}, i.e., every function returns the
+expected value.
 
 \section{Implementation}
 
 \subsection{Segments of \texttt{ConstantProp.cpp}}
 
-\subsubsection*{Dataflow facts (lines 20--34)}
+We go through the whole source file, from top to bottom.
+
+\subsubsection*{Headers (lines 1--19)}
+
+\begin{lstlisting}[style=cpp,firstnumber=1]
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Plugins/PassPlugin.h"
+#include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
+
+using namespace llvm;
+
+namespace
+{
+\end{lstlisting}
+
+The headers provide what the pass uses:
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Header (lines) & Used for \\
+\midrule
+\texttt{DenseMap.h}, \texttt{SmallVector.h} (1--2) & data structures \\
+\texttt{ConstantFolding.h} (3) & \texttt{ConstantFoldInstOperands} \\
+\texttt{CFG.h} (4) & \texttt{predecessors} \\
+\texttt{Constants.h}, \texttt{Function.h}, \texttt{Instructions.h}, & \\
+\quad\texttt{Module.h} (5, 7--9) & the IR classes and \texttt{DataLayout} \\
+\texttt{Dominators.h} (6) & the \texttt{DominatorTree} for mem2reg \\
+\texttt{PassManager.h} (10) & \texttt{PassInfoMixin}, \texttt{PreservedAnalyses} \\
+\texttt{PassBuilder.h}, \texttt{PassPlugin.h} (11--12) & registering the pass \\
+\texttt{Local.h} (13) & \texttt{ConstantFoldTerminator}, \\
+ & \quad\texttt{removeUnreachableBlocks} \\
+\texttt{PromoteMemToReg.h} (14) & \texttt{isAllocaPromotable}, \texttt{PromoteMemToReg} \\
+\bottomrule
+\end{tabular}
+\end{center}
+The anonymous namespace (lines 18--19) keeps every
+helper local to this file.
+
+\subsubsection*{Dataflow values (lines 20--34)}
 
 \begin{lstlisting}[style=cpp,firstnumber=20]
   using Constants = DenseMap<const Value *, Constant *>;
@@ -465,17 +981,21 @@ the pass does not look across functions.
   }
 \end{lstlisting}
 
-A dataflow fact $S$ is a map from a variable to its
-constant; a missing key means NAC. \texttt{IsTop} marks a
-special state $\top$, i.e., ``no predecessor seen yet'',
-which is the identity of the meet. \texttt{lookup} is
-$\val_S(u)$: a literal constant is its own value, and
-otherwise the fact is looked up in $S$, where
-\texttt{nullptr} means NAC.
+A dataflow value $S$ is a map from a variable to its
+constant, so each entry $x \mapsto c$ is the fact
+$\fact{x}{c}$, and a missing key means NAC.
+\texttt{IsTop} marks a special state $\top$, i.e., ``no
+predecessor seen yet'', which is the identity of the
+meet. \texttt{BlockConstants} maps each block to its
+state, so it can hold all $\IN[B]$ or all $\OUT[B]$.
+\texttt{lookup} is $\val_S(u)$: a literal constant is
+its own value, and otherwise the fact is looked up in
+$S$, where \texttt{nullptr} means NAC.
 
-\subsubsection*{Join function (lines 37--50)}
+\subsubsection*{Join function (lines 36--50)}
 
-\begin{lstlisting}[style=cpp,firstnumber=37]
+\begin{lstlisting}[style=cpp,firstnumber=36]
+  // Top is the identity for meet; concrete states contain known constants.
   State meet(State Left, const State &Right)
   {
     if (Left.IsTop)
@@ -494,11 +1014,13 @@ otherwise the fact is looked up in $S$, where
 
 This implements the $\cap$ in~\eqref{eq:in}. Lines 39--42
 make $\top$ the identity. Lines 43--48 keep a fact
-$x = c$ only if \texttt{Right} maps $x$ to the same $c$;
-a missing or different constant removes it, i.e.,
+$\fact{x}{c}$ only if \texttt{Right} maps $x$ to the same
+$c$; a missing or different constant removes it, i.e.,
 $c \wedge \NAC = \NAC$ and $c_1 \wedge c_2 = \NAC$. The
 iterator is advanced before \texttt{erase} so that the
-loop stays valid.
+loop stays valid. \texttt{Left} is taken by value, so
+the caller can move its state in and get the result
+back without a copy.
 
 \subsubsection*{$\phi$-nodes (lines 52--64)}
 
@@ -522,7 +1044,8 @@ This implements~\eqref{eq:phi}. Line 57 evaluates each
 incoming value $v_j$ in $\OUT[P_j]$, the state at the end
 of its incoming block, not in $\IN[B]$. Line 59 is the
 meet over the edges: a NAC operand or two different
-constants give NAC.
+constants give NAC. Otherwise, all operands agree, and
+line 63 returns that constant.
 
 \subsubsection*{Transfer function (lines 66--96)}
 
@@ -569,7 +1092,8 @@ $\val_S(u_j)$ for every operand and stop at the first
 NAC. Line 83 is $\fold$, done by LLVM's constant folder,
 e.g., \texttt{add 7, 5} $\to$ \texttt{12} and
 \texttt{icmp eq 3, 3} $\to$ \texttt{true}; it returns
-\texttt{nullptr}, i.e., NAC, if it cannot fold.
+\texttt{nullptr}, i.e., NAC, if it cannot fold, as for
+the \texttt{alloca} in \texttt{@escaping\_slot}.
 
 \texttt{transfer} implements~\eqref{eq:out}
 through~\eqref{eq:inst}. Starting from $\IN[B]$, it walks
@@ -596,19 +1120,87 @@ the next one, e.g., \var{sum} to \var{result} in
             Allocas.push_back(AI);
             break;
           }
-\end{lstlisting}
-\begin{lstlisting}[style=cpp,firstnumber=112]
+    if (Allocas.empty())
+      return false;
+
     DominatorTree DT(F);
     PromoteMemToReg(Allocas, DT);
+    return true;
+  }
 \end{lstlisting}
 
 Since the analysis tracks only SSA registers, a value
-kept in memory is invisible to it. A promotable
-\texttt{alloca}, i.e., one used only by plain loads and
-stores whose address does not escape, is turned into SSA
-registers and $\phi$-nodes before the analysis. This is
-why \texttt{@straight} folds completely, while
+kept in memory is invisible to it. Lines 101--108
+collect the \texttt{alloca}s in the entry block that are
+promotable, i.e., used only by plain loads and stores
+and whose address does not escape, and that have at
+least one \texttt{load}; an \texttt{alloca} that is never
+loaded has no value to propagate. If there is none,
+lines 109--110 report no change. Otherwise, lines
+112--114 build the dominator tree and turn the selected
+\texttt{alloca}s into SSA registers and $\phi$-nodes.
+This is why \texttt{@straight} folds completely, while
 \texttt{@escaping\_slot} keeps its \texttt{alloca}.
+
+\subsubsection*{Using the results (lines 117--134)}
+
+\begin{lstlisting}[style=cpp,firstnumber=117]
+  bool applyConstants(Function &F, const BlockConstants &Out)
+  {
+    bool Changed = false;
+    for (BasicBlock &B : F)
+      for (auto It = B.begin(); It != B.end();)
+      {
+        Instruction &I = *It++;
+        Constant *C = Out.find(&B)->second.Facts.lookup(&I);
+        if (!C)
+          continue;
+        I.replaceAllUsesWith(C);
+        I.eraseFromParent();
+        Changed = true;
+      }
+    for (BasicBlock &B : F)
+      Changed |= ConstantFoldTerminator(&B);
+    return Changed;
+  }
+\end{lstlisting}
+
+For each instruction $I$ in $B$, line 124 checks whether
+$\fact{I}{c} \in \OUT[B]$. If so, every use of $I$ is
+replaced by $c$ and $I$ is deleted; the iterator is
+advanced first so that deletion is safe. Lines 131--132
+then turn branches on constant conditions into
+unconditional branches, as in \texttt{@branch}. The
+function reports whether anything changed.
+
+\subsubsection*{The pass and its rounds (lines 136--149)}
+
+\begin{lstlisting}[style=cpp,firstnumber=136]
+  class ConstantPropPass : public PassInfoMixin<ConstantPropPass>
+  {
+  public:
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &)
+    {
+      bool Changed = promoteLocals(F);
+      const DataLayout &DL = F.getParent()->getDataLayout();
+      bool LocalChange;
+      do
+      {
+        LocalChange = removeUnreachableBlocks(F);
+
+        // Compute block inputs and outputs without changing the IR. Each
+        // successor receives the facts produced by its predecessors.
+\end{lstlisting}
+
+\texttt{ConstantPropPass} is a new-pass-manager function
+pass; \texttt{PassInfoMixin} provides its name, and
+\texttt{run} is called once per defined function. Line
+141 promotes memory once, before any round. Line 142
+gets the \texttt{DataLayout}, which the constant folder
+needs for type sizes. Each round of the \texttt{do} loop
+starts with \texttt{removeUnreachableBlocks} at line 146,
+so that every block except the entry has a predecessor
+when the equations are solved.
 
 \subsubsection*{Fixed-point loop (lines 150--178)}
 
@@ -645,78 +1237,83 @@ why \texttt{@straight} folds completely, while
 \end{lstlisting}
 
 \texttt{In} and \texttt{Out} hold $\IN[B]$ and
-$\OUT[B]$. Lines 150--155 create them with the default
+$\OUT[B]$. They are rebuilt in every round, since the
+previous round may have changed the IR. Lines 151--155
+create an entry for every block with the default
 \texttt{State()}, which is the empty set $\emptyset$, not
-$\top$. Lines 163--165 compute~\eqref{eq:in}, starting
-from $\top$ since it is the identity of the meet. Only a
-block with no predecessors keeps $\top$; since
-unreachable blocks are removed beforehand, that block is
-the entry, and lines 168--169 give it
+$\top$; this also guarantees that the
+\texttt{Out.find} calls at lines 58 and 124 always find
+their block. Lines 163--165 compute~\eqref{eq:in},
+starting from $\top$ since it is the identity of the
+meet. Only a block with no predecessors keeps $\top$;
+since unreachable blocks were removed at line 146, that
+block is the entry, and lines 168--169 give it
 $\IN[\var{entry}] = \emptyset$. Line 170
 computes~\eqref{eq:out}, passing \texttt{Out} so that
-$\phi$-nodes can read $\OUT[P_j]$. The loop stops when a
-whole pass changes nothing, i.e., a fixed point.
+$\phi$-nodes can read $\OUT[P_j]$. Lines 171--176 store
+the new values and record a change, and line 178 stops
+when a whole sweep changes nothing, i.e., a fixed point.
 
 Blocks are visited in layout order, and a new value is
-used by later blocks in the same pass. The order only
-changes how many passes are needed, as in
+used by later blocks in the same sweep. The order only
+changes how many sweeps are needed, as in
 \texttt{@backwards\_order}; it does not change the
 result.
 
-\subsubsection*{Using the results (lines 117--134)}
+\subsubsection*{End of a round (lines 179--187)}
 
-\begin{lstlisting}[style=cpp,firstnumber=117]
-  bool applyConstants(Function &F, const BlockConstants &Out)
-  {
-    bool Changed = false;
-    for (BasicBlock &B : F)
-      for (auto It = B.begin(); It != B.end();)
-      {
-        Instruction &I = *It++;
-        Constant *C = Out.find(&B)->second.Facts.lookup(&I);
-        if (!C)
-          continue;
-        I.replaceAllUsesWith(C);
-        I.eraseFromParent();
-        Changed = true;
-      }
-    for (BasicBlock &B : F)
-      Changed |= ConstantFoldTerminator(&B);
-    return Changed;
-  }
-\end{lstlisting}
+\begin{lstlisting}[style=cpp,firstnumber=179]
 
-For each instruction $I$ in $B$, line 124 checks whether
-$(I = c) \in \OUT[B]$. If so, every use of $I$ is
-replaced by $c$ and $I$ is deleted; the iterator is
-advanced first so that deletion is safe. Lines 131--132
-then turn branches on constant conditions into
-unconditional branches.
-
-\subsubsection*{Rounds (lines 141--146, 180--184)}
-
-\begin{lstlisting}[style=cpp,firstnumber=141]
-      bool Changed = promoteLocals(F);
-      const DataLayout &DL = F.getParent()->getDataLayout();
-      bool LocalChange;
-      do
-      {
-        LocalChange = removeUnreachableBlocks(F);
-\end{lstlisting}
-\begin{lstlisting}[style=cpp,firstnumber=180]
         LocalChange |= applyConstants(F, Out);
         Changed |= LocalChange;
       } while (LocalChange);
 
       return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+  };
+} // namespace
 \end{lstlisting}
 
-The analysis and the transformation are repeated until
-neither changes the IR. Folding a branch can make a block
-unreachable, and removing it removes a predecessor and a
-$\phi$ input, which can expose new constants in the next
-round, as in \texttt{@branch}. The pass reports that
-analyses are invalidated only if it changed something.
+Line 180 uses the fixed point to transform the IR, and
+line 182 starts another round if the round changed
+anything. Folding a branch can make a block unreachable,
+and removing it removes a predecessor and a $\phi$
+input, which can expose new constants in the next round,
+as in \texttt{@branch}. Line 184 reports that analyses
+are invalidated only if the pass changed something.
+
+\subsubsection*{Plugin registration (lines 189--206)}
+
+\begin{lstlisting}[style=cpp,firstnumber=189]
+extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo()
+{
+  return {LLVM_PLUGIN_API_VERSION,
+          "ConstantProp",
+          LLVM_VERSION_STRING,
+          [](PassBuilder &PB)
+          {
+            PB.registerPipelineParsingCallback(
+                [](StringRef Name, FunctionPassManager &FPM,
+                   ArrayRef<PassBuilder::PipelineElement> InnerPipeline)
+                {
+                  if (Name != "constant-prop" || !InnerPipeline.empty())
+                    return false;
+                  FPM.addPass(ConstantPropPass());
+                  return true;
+                });
+          }};
+}
+\end{lstlisting}
+
+\texttt{llvmGetPassPluginInfo} is the entry point that
+\texttt{opt -load-pass-plugin} looks up in the shared
+library. It returns the plugin API version, the plugin
+name, and a callback that registers a pipeline parsing
+callback. When the pipeline contains the name
+\texttt{constant-prop} with no nested pipeline, lines
+200--203 add a \texttt{ConstantPropPass} to the function
+pass manager. This is how the test runs the pass with
+\texttt{-passes=constant-prop}.
 
 \subsection{Explaining Why The Source Code Is Correct}
 
@@ -728,9 +1325,9 @@ and~\eqref{eq:inst}, and \texttt{constantPhi}
 implements~\eqref{eq:phi}. For $B = I_1; \dots; I_n$,
 \texttt{transfer} computes
 $f_{I_n}(\cdots f_{I_1}(\IN[B]))$, where $f_I$ is the
-rule in~\eqref{eq:inst}. A fact $x = c$ is in this set
+rule in~\eqref{eq:inst}. A fact $\fact{x}{c}$ is in this set
 exactly when either $x$ is defined by some $I_k$ that
-folds to $c$, or $(x = c) \in \IN[B]$ and $x$ is not
+folds to $c$, or $\fact{x}{c} \in \IN[B]$ and $x$ is not
 defined in $B$.
 
 \textbf{The loop terminates.} Each set is a subset of the
@@ -747,7 +1344,7 @@ since each round that reports a change deletes an
 instruction or a block, or turns a conditional branch
 into an unconditional one.
 
-\textbf{Every fact is true.} A fact $(x = c) \in \OUT[B]$
+\textbf{Every fact is true.} A fact $\fact{x}{c} \in \OUT[B]$
 holds on every path to the end of $B$. The entry assumes
 nothing about the arguments. The join keeps only facts
 that hold on \emph{all} predecessors. A fact is generated
@@ -762,7 +1359,7 @@ processed yet contributes ``nothing known'', which can
 lose facts but never invent them.
 
 \textbf{The replacement is safe.} \texttt{applyConstants}
-replaces $I$ by $c$ only if $(I = c) \in \OUT[B]$ for the
+replaces $I$ by $c$ only if $\fact{I}{c} \in \OUT[B]$ for the
 block $B$ that defines $I$. Nothing after $I$ in $B$
 redefines it, so the fact means that $I$ always evaluates
 to $c$. By SSA, every use of $I$ is dominated by its
